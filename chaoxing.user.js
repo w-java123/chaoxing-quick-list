@@ -1,0 +1,543 @@
+// ==UserScript==
+// @name         一键查看学习通作业/考试
+// @namespace    local.chaoxing.simple-list
+// @version      1.3.1
+// @homepageURL  https://github.com/w-java123/chaoxing-quick-list
+// @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
+// @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
+// @downloadURL  https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
+// @description  按需查看作业和考试，可在本机忽略或恢复单份作业。
+// @match        https://i.chaoxing.com/*
+// @match        https://i.mooc.chaoxing.com/*
+// @match        https://mooc2-ans.chaoxing.com/*
+// @match        https://mooc1.chaoxing.com/mycourse/*
+// @match        https://mooc1-api.chaoxing.com/work/stu-work*
+// @license      AGPL-3.0-or-later
+// @copyright    lcandy2 All Rights Reserved
+// @copyright    2025, Coren (Modified based on original work)
+// @require      https://cdn.jsdelivr.net/npm/vue@3.4.27/dist/vue.global.prod.js
+// @require      data:application/javascript,%3Bwindow.Vue%3DVue%3B
+// @require      https://cdn.jsdelivr.net/npm/vuetify@3.6.6/dist/vuetify.min.js
+// @require      data:application/javascript,%3B
+// @resource     vuetifyCSS https://cdn.jsdelivr.net/npm/vuetify@3.6.6/dist/vuetify.min.css
+// @grant        GM_getResourceText
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      mooc1-api.chaoxing.com
+// @connect      mooc1.chaoxing.com
+// @noframes
+// @run-at       document-end
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  if (/\/exam-ans\//.test(location.pathname)) return;
+
+  // 修改版：取自 https://github.com/Cooanyh/chaoxing-list 2.6.0，2026-12-16
+  // 沿用原版列表组件和解析，改用弹窗加载，仅保留作业、考试，增加本地忽略。
+  // AGPL-3.0-or-later https://www.gnu.org/licenses/agpl-3.0.html
+  const vue = Vue;
+  const work = 'https://mooc1-api.chaoxing.com/work/stu-work';
+  const phone = 'https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode';
+  function request(url) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 15000, onerror: reject, ontimeout: reject, onabort: reject,
+        onload(res) {
+          if (res.status !== 200) return reject();
+          const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
+          if (doc.querySelector('input[type=password]')) return reject();
+          resolve(doc);
+        }
+      });
+    });
+  }
+
+  function extractTasks(doc = document) {
+    let taskElements = doc.querySelectorAll("#chaoxing-assignment-wrapper ul.nav > li");
+    if (taskElements.length === 0) taskElements = doc.querySelectorAll("ul.nav > li");
+
+    const tasks = Array.from(taskElements).map((task) => {
+      var _a, _b, _c;
+      const optionElement = task.querySelector('div[role="option"]');
+      let title = "";
+      let status = "";
+      let uncommitted = false;
+      let statusKnown = false;
+      let course = "";
+      let leftTime = "";
+      if (optionElement) {
+        title = ((_a = optionElement.querySelector("p")) == null ? void 0 : _a.textContent) || "";
+        const statusElement = optionElement.querySelector("span:nth-of-type(1)");
+        status = (statusElement == null ? void 0 : statusElement.textContent) || "";
+        statusKnown = !!statusElement;
+        uncommitted = (statusElement == null ? void 0 : statusElement.className.includes("status")) || false;
+        course = ((_b = optionElement.querySelector("span:nth-of-type(2)")) == null ? void 0 : _b.textContent) || "";
+        leftTime = ((_c = optionElement.querySelector(".fr")) == null ? void 0 : _c.textContent) || "";
+      }
+      const raw = task.getAttribute("data") || "";
+      let workId = "";
+      let courseId = "";
+      let clazzId = "";
+      if (raw) {
+        const rawUrl = new URL(raw, work);
+        const searchParams = rawUrl.searchParams;
+        workId = searchParams.get("taskrefId") || searchParams.get("workId") || "";
+        courseId = searchParams.get("courseId") || "";
+        clazzId = searchParams.get("clazzId") || searchParams.get("classId") || "";
+      }
+      return { type: "作业", title, status, statusKnown, uncommitted, course, leftTime, workId, courseId, clazzId, raw };
+    });
+    return tasks;
+  }
+
+  function extractExams(doc = document) {
+    let examElements = doc.querySelectorAll("#chaoxing-assignment-wrapper ul.ks_list > li");
+    if (examElements.length === 0) examElements = doc.querySelectorAll("ul.ks_list > li");
+
+    const exams = Array.from(examElements).map((exam) => {
+      var _a, _b, _c, _d;
+      const dlElement = exam.querySelector("dl");
+      const imgElement = exam.querySelector("div.ks_pic > img");
+      let title = "";
+      let timeLeft = "";
+      let status = "";
+      let expired = false;
+      let examId = "";
+      let courseId = "";
+      let classId = "";
+      if (dlElement) {
+        title = ((_a = dlElement.querySelector("dt")) == null ? void 0 : _a.textContent) || "";
+        timeLeft = ((_b = dlElement.querySelector("dd")) == null ? void 0 : _b.textContent) || "";
+      }
+      if (imgElement) {
+        expired = ((_c = imgElement.getAttribute("src")) == null ? void 0 : _c.includes("ks_02")) || false;
+      }
+      status = ((_d = exam.querySelector("span.ks_state")) == null ? void 0 : _d.textContent) || "";
+      const raw = exam.getAttribute("data") || "";
+      if (raw) {
+        let fullRaw = raw;
+        if (raw.startsWith('/')) fullRaw = new URL(raw, phone).href;
+        try {
+          const rawUrl = new URL(fullRaw);
+          const searchParams = rawUrl.searchParams;
+          examId = searchParams.get("taskrefId") || searchParams.get("examId") || "";
+          courseId = searchParams.get("courseId") || "";
+          classId = searchParams.get("classId") || searchParams.get("clazzId") || searchParams.get("classId") || "";
+        } catch (e) { }
+      }
+      const finished = status.includes("已完成") || status.includes("待批阅");
+      return { type: "考试", title, status, timeLeft, expired, finished, examId, courseId, classId, raw };
+    });
+    return exams;
+  }
+
+  function extractExamsFromTable(doc = document) {
+    let examRows = doc.querySelectorAll("table.dataTable tr.dataTr");
+    if (examRows.length === 0) return [];
+
+    const exams = Array.from(examRows).map((row) => {
+      const cells = row.querySelectorAll("td");
+      if (cells.length < 9) return null;
+
+      const index = cells[0]?.textContent?.trim() || "";
+      const title = cells[1]?.textContent?.trim() || "";
+      const timeRange = cells[2]?.textContent?.trim() || "";
+      const duration = cells[3]?.textContent?.trim() || "";
+      const examStatus = cells[4]?.textContent?.trim() || "";
+      const answerStatus = cells[5]?.textContent?.trim() || "";
+      const score = cells[6]?.textContent?.trim() || "---";
+      const examMethod = cells[7]?.textContent?.trim() || "";
+
+      // 从操作链接中提取参数
+      const actionLink = cells[8]?.querySelector("a");
+      const actionText = actionLink?.textContent?.trim() || "";
+      const onclickAttr = actionLink?.getAttribute("onclick") || "";
+
+      let courseId = "";
+      let classId = "";
+      let examId = "";
+      let raw = "";
+
+      const goMatch = onclickAttr.match(/go\(['"]([^'"]+)['"]\)/);
+      if (goMatch) {
+        raw = goMatch[1];
+        try {
+          const fullUrl = new URL(raw, window.location.origin);
+          const refer = fullUrl.searchParams.get("refer") || "";
+          const referDecoded = decodeURIComponent(refer);
+          const referUrl = new URL(referDecoded, window.location.origin);
+          courseId = referUrl.searchParams.get("courseId") || fullUrl.searchParams.get("moocId") || "";
+          classId = referUrl.searchParams.get("classId") || fullUrl.searchParams.get("clazzid") || "";
+          examId = referUrl.searchParams.get("examId") || "";
+        } catch (e) {
+          const moocMatch = onclickAttr.match(/moocId=(\d+)/);
+          const clazzMatch = onclickAttr.match(/clazzid=(\d+)/);
+          const examIdMatch = onclickAttr.match(/examId=(\d+)/);
+          if (moocMatch) courseId = moocMatch[1];
+          if (clazzMatch) classId = clazzMatch[1];
+          if (examIdMatch) examId = examIdMatch[1];
+        }
+      }
+
+      const expired = examStatus.includes("已结束");
+      const finished = answerStatus.includes("已完成") || answerStatus.includes("待批阅");
+      const status = answerStatus || examStatus;
+      const timeLeft = expired ? "已结束" : timeRange;
+
+      return {
+        type: "考试",
+        title,
+        status,
+        timeLeft,
+        timeRange,
+        duration,
+        examStatus,
+        answerStatus,
+        score,
+        examMethod,
+        expired,
+        finished,
+        examId,
+        courseId,
+        classId,
+        raw
+      };
+    }).filter(e => e !== null);
+
+    return exams;
+  }
+
+  const API_VISIT_COURSE = "https://mooc1.chaoxing.com/visit/stucoursemiddle?ismooc2=1";
+  const API_EXAM_LIST = "https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examlist?edition=1&nohead=0&fid=";
+  const API_OPEN_EXAM = "https://mooc1-api.chaoxing.com/exam-ans/exam/test/examcode/examnotes";
+
+  const rows = vue.shallowRef([]);
+  const filter = vue.ref('pending');
+  const search = vue.ref('');
+  const active = vue.computed(() => rows.value.filter(item => !item.ignored));
+  const pending = vue.computed(() => active.value.filter(item => item.pending));
+  const visible = vue.computed(() => {
+    if (filter.value === 'ignored') return rows.value.filter(item => item.ignored);
+    return filter.value === 'pending' ? pending.value : active.value;
+  });
+
+  function minutes(item) {
+    const time = item.leftTime || item.timeLeft || '';
+    if (!/剩余|倒计时/.test(time)) return Infinity;
+    const parts = [...time.matchAll(/(\d+)\s*(天|小时|分钟|分)/g)];
+    return parts.length ? parts.reduce((n, [, num, unit]) =>
+      n + Number(num) * (unit === '天' ? 1440 : unit === '小时' ? 60 : 1), 0) : Infinity;
+  }
+
+  function timeCell({ item }) {
+    const raw = item.leftTime || item.timeLeft || '';
+    const total = minutes(item);
+    let text = raw || '—';
+    if (Number.isFinite(total) && /^剩余[\s\d天小时分钟]+$/.test(raw)) {
+      const d = Math.floor(total / 1440);
+      const h = Math.floor(total / 60) % 24;
+      const m = total % 60;
+      text = [d && d + '天', h && h + '小时', m && m + '分'].filter(Boolean).join(' ') || raw;
+      if (item.type === '考试' && text !== raw) text = '剩余 ' + text;
+    }
+    return vue.h('span', { class: item.pending && total <= 1440 ? 'time urgent' : 'time', title: raw }, text);
+  }
+
+  function emptyText() {
+    if (search.value) return '没有匹配的结果，换个关键词试试';
+    if (filter.value === 'ignored') return '还没有忽略的作业';
+    if (filter.value === 'pending') return '暂无未完成项';
+    return '暂无记录';
+  }
+
+  function statusCell({ item }) {
+    return vue.h('span', { class: item.pending ? 'status pending' : 'status' }, item.status || '未标明');
+  }
+
+  function toggleIgnored(item) {
+    GM_setValue(item.key, !item.ignored);
+    rows.value = rows.value.map(row => row.key === item.key ? {...row, ignored: !item.ignored} : row);
+    updateFilters();
+  }
+
+  const _sfc_main$2 = /* @__PURE__ */ vue.defineComponent({
+    __name: "tasks-list",
+    setup(__props) {
+      const extractedData = visible;
+      const headers = [
+        { key: "title", title: "作业名称" },
+        { key: "course", title: "课程" },
+        { key: "leftTime", title: "剩余时间", sortRaw: (a,b) => minutes(a) - minutes(b) },
+        { key: "status", title: "状态" },
+        { key: "action", title: "操作", sortable: false },
+        { key: "ignore", title: "", sortable: false }
+      ];
+      const getCourseLinkHref = (item) => {
+        const courseId = item.courseId;
+        const clazzId = item.clazzId;
+        const requestUrl = new URL(API_VISIT_COURSE);
+        requestUrl.searchParams.append("courseid", courseId);
+        requestUrl.searchParams.append("clazzid", clazzId);
+        requestUrl.searchParams.append("pageHeader", "8");
+        return requestUrl.href;
+      };
+      return (_ctx, _cache) => {
+        const _component_v_btn = vue.resolveComponent("v-btn");
+        const _component_v_data_table = vue.resolveComponent("v-data-table");
+        return vue.h(_component_v_data_table, {
+              "no-data-text": emptyText(), items: vue.unref(extractedData), search: search.value, mobile: false, hover: "", headers, sticky: "", "items-per-page": "-1", "hide-default-footer": ""
+            }, {
+              "item.ignore": vue.withCtx(({ item }) => item.key
+                ? vue.h(_component_v_btn, { variant: "text", onClick: () => toggleIgnored(item) },
+                    () => item.ignored ? "恢复" : "忽略")
+                : "缺少作业编号"),
+              "item.status": statusCell,
+              "item.leftTime": timeCell,
+              "item.action": vue.withCtx(({ item }) => [
+                vue.createVNode(_component_v_btn, {
+                  variant: item.uncommitted ? "tonal" : "plain", color: "primary", href: getCourseLinkHref(item), target: "_blank", rel: "noopener noreferrer"
+                }, {
+                  default: vue.withCtx(() => [vue.createTextVNode(vue.toDisplayString(item.uncommitted ? "立即完成" : "查看详情"), 1)])
+                }, 1032, ["variant", "href"])
+              ])
+        });
+      };
+    }
+  });
+  const _sfc_main = /* @__PURE__ */ vue.defineComponent({
+    __name: "exams-list",
+    setup(__props) {
+      const extractedData = visible;
+      const headers = [
+        { key: "title", title: "考试名称" },
+        { key: "timeLeft", title: "考试时间", sortRaw: (a,b) => minutes(a) - minutes(b) },
+        { key: "status", title: "状态" },
+        { key: "action", title: "操作", sortable: false }
+      ];
+      const getCourseLinkHref = (item) => {
+        if (!item.examId || !item.classId || !item.courseId) return API_EXAM_LIST;
+        const requestUrl = new URL(API_OPEN_EXAM);
+        requestUrl.searchParams.append("courseId", item.courseId);
+        requestUrl.searchParams.append("classId", item.classId);
+        requestUrl.searchParams.append("examId", item.examId);
+        return requestUrl.href;
+      };
+      return (_ctx, _cache) => {
+        const _component_v_btn = vue.resolveComponent("v-btn");
+        const _component_v_data_table = vue.resolveComponent("v-data-table");
+        return vue.h(_component_v_data_table, {
+              "no-data-text": emptyText(), items: vue.unref(extractedData), search: search.value, mobile: false, hover: "", headers, sticky: "", "items-per-page": "-1", "hide-default-footer": ""
+            }, {
+              "item.status": statusCell,
+              "item.timeLeft": timeCell,
+              "item.action": vue.withCtx(({ item }) => [
+                vue.createVNode(_component_v_btn, {
+                  variant: item.finished || item.expired ? "plain" : "tonal", color: "primary", href: getCourseLinkHref(item), target: "_blank", rel: "noopener noreferrer"
+                }, {
+                  default: vue.withCtx(() => [vue.createTextVNode(vue.toDisplayString(item.finished || item.expired ? "查看详情" : "前往考试"), 1)])
+                }, 1032, ["variant", "href"])
+              ])
+        });
+      };
+    }
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = host.attachShadow({mode: 'open'});
+  const icon = path => '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' + path + '"/></svg>';
+  const book = icon('M6 3h14v18H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3ZM3 18a3 3 0 0 1 3-3h14M8 3v12m4-7h4');
+  const paper = icon('M14 3H5v18h14V8l-5-5v5h5M9 14l2 2 4-5');
+  root.innerHTML = `
+    <style>
+      :host{all:initial}
+      dialog,nav{font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:#172c42}
+      svg{width:18px;height:18px;flex:none}
+      button{font:inherit;cursor:pointer}
+      nav{position:fixed;right:16px;bottom:13%;z-index:2147483646;display:grid;background:white;border:1px solid #dce5f3;border-radius:14px;box-shadow:0 5px 24px #15376624;padding:4px}
+      nav button{display:flex;gap:7px;align-items:center;border-radius:10px;padding:10px 12px;color:#2355b8;font-weight:600}
+      nav button:hover{background:#edf4ff}
+      :focus-visible{outline:2px solid #427df5;outline-offset:-2px}
+      *,*::before,*::after{box-sizing:border-box}
+      dialog{position:fixed;inset:0;margin:auto;width:min(1040px,94vw);max-width:96vw;max-height:88vh;padding:0;border:0;border-radius:18px;overflow:hidden;box-shadow:0 22px 75px #0a284340;background:white;color:#172c42}
+      dialog[open]{display:flex;flex-direction:column}
+      dialog::backdrop{background:#13243d70}
+      header,footer,.tools{display:flex;align-items:center;gap:12px;padding:18px 24px;flex:none}
+      header{background:linear-gradient(110deg,#eef5ff,white 78%);padding-block:20px}
+      header>svg{width:40px;height:40px;padding:9px;background:#275ee1;color:white;border-radius:12px;box-shadow:0 3px 7px #1949a51c}
+      strong{font-size:21px;letter-spacing:.5px;margin-right:auto}
+      header a,footer{font-size:13px;color:#536a83;text-decoration:none}
+      header a:hover{color:#115bc0}
+      header button{display:grid;place-items:center;color:#536781;width:32px;height:32px;border-radius:50%;background:#f1f5fb}
+      header button:hover{background:#dfe9fa}
+      .tools{flex-wrap:wrap;gap:24px;padding-block:0;border-bottom:1px solid #e3eaf4}
+      .tools button{display:flex;align-items:center;gap:6px;height:56px;color:#55657d;border-bottom:3px solid transparent;padding-top:3px}
+      .tools button:hover,.tools button[aria-pressed=true]{color:#2258d1}
+      .tools button[aria-pressed=true]{border-color:currentColor;font-weight:600}
+      .tools span{font:600 12px/20px system-ui;background:#f1f4f8;border-radius:6px;padding:0 6px}
+      .tools button[aria-pressed=true] span{background:#e8efff}
+      .tools [hidden],.tools[hidden],footer:empty,section:empty{display:none}
+      .tools label{display:flex;align-items:center;gap:8px;border:1px solid #dce3ed;background:#f8fafc;color:#70819a;border-radius:9px;height:36px;width:244px;padding:0 12px;margin-left:auto}
+      .tools label:focus-within{outline:2px solid #85b5ff;background:white}
+      input[type=search]{font:inherit;outline:none;min-width:0;width:100%;color:#172c42}
+      section{padding:24px}
+      footer{padding:10px 24px;background:#fff7e6;color:#83480b}
+      main{min-height:0;display:flex;flex-direction:column;overflow:hidden}
+      .v-table{min-height:0;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#172c42}
+      .v-table__wrapper{overflow:auto;overscroll-behavior:contain}
+      .v-table .v-table__wrapper>table>thead>tr>th{height:42px;background:#f3f6fb;color:#526579;font-size:13px;white-space:nowrap}
+      .v-table .v-table__wrapper>table>tbody>tr>td{height:62px;font-size:14px;padding:7px 16px;overflow-wrap:anywhere;border-color:#edf1f6}
+      .v-table .v-table__wrapper>table>tbody>tr>td:first-child{white-space:normal;min-width:165px;overflow-wrap:anywhere;font-weight:600;font-size:15px;padding-left:24px}
+      .v-table th:has(+th:last-child:not([aria-sort])),.v-table th:last-child{text-align:center}
+      .v-table th:first-child{padding-left:24px!important}
+      .v-table td:has(.v-btn){width:1%;padding-inline:8px!important}
+      .v-table td:last-child{padding-right:18px!important}
+      .v-table .v-btn{font-size:14px;letter-spacing:0;height:32px;border-radius:7px;padding:0 12px}
+      .v-table button.v-btn{color:#5f7188}
+      .v-table a.v-btn--variant-tonal{background:#edf3ff;color:#2055c9!important}
+      .v-table a.v-btn--variant-tonal .v-btn__underlay{opacity:0}
+      .v-table a.v-btn--variant-tonal:hover{background:#225adb;color:white!important}
+      .v-table .v-btn--variant-plain{opacity:1}
+      .v-table .v-btn{white-space:nowrap}
+      .v-table td:nth-child(2){color:#52657f}
+      .time{font-variant-numeric:tabular-nums;color:#354962}
+      .urgent{font-weight:600;color:#c23325}
+      .status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:13px;border-radius:20px;padding:3px 10px;background:#eff3f8;color:#536682}
+      .status:before{content:'';width:6px;height:6px;background:currentColor;border-radius:50%}
+      .pending{background:#fff4e2;color:#a75305}
+      .pending:before{background:#f49b21}
+      .v-data-table th .v-icon{display:none}
+      th[aria-sort=ascending]:after{content:' ↑'}
+      th[aria-sort=descending]:after{content:' ↓'}
+      @media(max-width:900px){
+        header,.tools{padding-inline:16px}
+        .tools{gap:14px}
+        .v-table__wrapper>table,.v-table tbody{display:block}
+        .v-table thead{display:none}
+        .v-table tbody tr{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:7px 10px;padding:15px 16px;border-bottom:1px solid #e6ebf3}
+        .v-table .v-table__wrapper>table>tbody>tr>td:nth-child(n){display:block;border:none;padding:0!important;width:auto;height:auto;min-width:0}
+        .v-table td:first-child{grid-area:1/1/2/3}
+        .v-table td:has(.status){grid-area:1/3;justify-self:end}
+        .v-table td:nth-child(2):not(:has(.time)){grid-area:2/1/3/4}
+        .v-table td:has(.time){grid-area:3/1}
+        .v-table td:has(a){grid-area:3/2}
+        .v-table td:has(button){grid-area:3/3;justify-self:end}
+        .v-table td[colspan]{grid-column:1/-1}
+      }
+      @media(max-width:630px){
+        .tools{gap:0;justify-content:space-between;padding-bottom:12px}
+        .tools label{width:100%}
+        .tools button{height:44px;margin-bottom:10px;font-size:13px}
+        header{gap:8px;padding:14px}
+        strong{font-size:18px}
+        header>svg{width:34px;height:34px;padding:7px}
+        .v-table .v-btn{padding:0 8px;min-width:0}
+      }
+    </style>
+    <nav><button>${book}查看作业</button><button>${paper}查看考试</button></nav>
+    <dialog aria-labelledby="title"><header><strong id="title"></strong><a target="_blank" rel="noopener noreferrer">学习通原页 ↗</a><button id="close" aria-label="关闭">${icon('M6 6l12 12M18 6 6 18')}</button></header>
+      <div class="tools"><button id="pending"></button><button id="all"></button><button id="ignored"></button><label>${icon('M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6')}<input type="search" aria-label="搜索"></label></div>
+      <section></section><main></main><footer></footer></dialog>`;
+  const $ = css => root.querySelector(css);
+  const dialog = $('dialog');
+  const input = $('input');
+  const ui = Vuetify.createVuetify();
+  const style = document.createElement('style');
+  style.textContent = GM_getResourceText('vuetifyCSS') + ui.theme.styles.value;
+  root.prepend(style);
+
+  function updateFilters() {
+    function label(id, text, count) {
+      const badge = document.createElement('span');
+      badge.textContent = count;
+      $(id).replaceChildren(text + ' ', badge);
+    }
+    label('#pending', '未完成', pending.value.length);
+    label('#all', '全部', active.value.length);
+    label('#ignored', '已忽略', rows.value.length - active.value.length);
+    for (const button of root.querySelectorAll('.tools button')) {
+      button.setAttribute('aria-pressed', button.id === filter.value);
+    }
+  }
+  function resetScroll() {
+    $('.v-table__wrapper')?.scrollTo(0, 0);
+  }
+  input.oninput = () => { search.value = input.value.trim(); resetScroll(); };
+  for (const button of root.querySelectorAll('.tools button')) {
+    button.onclick = () => {
+      filter.value = button.id;
+      search.value = input.value = '';
+      updateFilters();
+      resetScroll();
+    };
+  }
+
+  async function load(source) {
+    const doc = await request(source);
+    const selector = source === work ? 'ul.nav' : source === phone ? 'ul.ks_list' : 'table.dataTable';
+    if (!doc.querySelector(selector)) throw Error('未识别列表');
+    if (source === work) return extractTasks(doc).filter(item => item.title);
+    return source === phone ? extractExams(doc) : extractExamsFromTable(doc);
+  }
+
+  let sequence = 0;
+  let app;
+  async function openList(homework) {
+    const run = ++sequence;
+    app?.unmount();
+    app = null;
+    $('.tools').hidden = true;
+    $('#ignored').hidden = !homework;
+    $('header>svg')?.remove();
+    $('header').insertAdjacentHTML('afterbegin', homework ? book : paper);
+    $('#title').textContent = homework ? '作业列表' : '考试列表';
+    search.value = input.value = '';
+    input.placeholder = homework ? '搜索作业或课程' : '搜索考试';
+    $('section').textContent = '正在读取…';
+    $('footer').textContent = '';
+    $('header a').href = homework ? work : API_EXAM_LIST;
+    dialog.showModal();
+    const results = await Promise.allSettled((homework ? [work] : [phone, API_EXAM_LIST]).map(load));
+    if (run !== sequence) return;
+    if (results.every(r => r.status === 'rejected')) {
+      $('section').textContent = '无法读取列表，请确认已登录学习通，或打开原页核对。';
+      return;
+    }
+    $('section').textContent = '';
+    if (results.some(r => r.status === 'rejected')) $('footer').textContent = '部分考试来源读取失败，请核对原页。';
+    if (homework) {
+      const uid = document.cookie.match(/(?:^|;\s*)_uid=(\d+)/)?.[1] || 'local';
+      rows.value = results[0].value.map(item => {
+        const key = item.workId && 'ignored:' + uid + ':' + JSON.stringify([item.courseId || null, item.clazzId || null, item.workId]);
+        return {...item, key, ignored: !!key && GM_getValue(key, false)};
+      });
+    } else {
+      const freshExams = [];
+      const seenExamKeys = new Set();
+      for (const e of results.flatMap(result => result.value || [])) {
+        const key = e.examId || e.title;
+        if (key && seenExamKeys.has(key)) continue;
+        if (key) seenExamKeys.add(key);
+        freshExams.push(e);
+
+      }
+      rows.value = freshExams;
+    }
+    rows.value = rows.value.map(item => ({
+      ...item,
+      pending: homework
+        ? !/待批|已交|已提交|已完成|已批|过期|截止|已结束/.test(item.status) && (item.uncommitted || /未交|未提交|未完成|打回|重做/.test(item.status) || !item.status)
+        : !item.finished && !item.expired && !/已结束|已提交|已交卷/.test(item.status)
+    })).sort((a,b) => Number(b.pending) - Number(a.pending) || minutes(a) - minutes(b));
+    filter.value = pending.value.length ? 'pending' : 'all';
+    updateFilters();
+    $('.tools').hidden = false;
+    app = vue.createApp(homework ? _sfc_main$2 : _sfc_main);
+    app.use(ui).mount($('main'));
+  }
+  $('#close').onclick = () => dialog.close();
+  $('nav button').onclick = () => openList(true);
+  $('nav button:last-child').onclick = () => openList(false);
+})();
+
