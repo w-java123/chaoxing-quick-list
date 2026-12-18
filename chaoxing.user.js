@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.3.2
+// @version      1.3.3
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -370,6 +370,9 @@
       header a,footer{font-size:13px;color:#536a83;text-decoration:none}
       header a:hover{color:#115bc0}
       header button{display:grid;place-items:center;color:#536781;width:32px;height:32px;border-radius:50%;background:#f1f5fb}
+      #switch{width:auto;padding:0 10px;color:#2258d1;background:#e6efff;border-radius:8px;white-space:nowrap}
+      #switch:hover{background:#d6e6ff}
+      @media(max-width:400px){header>svg{display:none}header a{font-size:12px}#switch{font-size:13px;padding:0 6px}}
       header button:hover{background:#dfe9fa}
       .tools{flex-wrap:wrap;gap:24px;padding-block:0;border-bottom:1px solid #e3eaf4}
       .tools button{display:flex;align-items:center;gap:6px;height:56px;color:#55657d;border-bottom:3px solid transparent;padding-top:3px}
@@ -436,7 +439,7 @@
       }
     </style>
     <nav><button>${book}查看作业</button><button>${paper}查看考试</button></nav>
-    <dialog aria-labelledby="title"><header><strong id="title"></strong><a target="_blank" rel="noopener noreferrer">学习通原页 ↗</a><button id="close" aria-label="关闭">${icon('M6 6l12 12M18 6 6 18')}</button></header>
+    <dialog aria-labelledby="title"><header><strong id="title"></strong><button id="switch"></button><a target="_blank" rel="noopener noreferrer">学习通原页 ↗</a><button id="close" aria-label="关闭">${icon('M6 6l12 12M18 6 6 18')}</button></header>
       <div class="tools"><button id="pending"></button><button id="all"></button><button id="ignored"></button><label>${icon('M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6')}<input type="search" aria-label="搜索"></label></div>
       <section></section><main></main><footer></footer></dialog>`;
   const $ = css => root.querySelector(css);
@@ -497,7 +500,9 @@
     $('section').textContent = '正在读取…';
     $('footer').textContent = '';
     $('header a').href = homework ? work : API_EXAM_LIST;
-    dialog.showModal();
+    $('#switch').textContent = homework ? '切换到考试' : '切换到作业';
+    $('#switch').onclick = () => openList(!homework);
+    if (!dialog.open) dialog.showModal();
     const results = await Promise.allSettled((homework ? [work] : [phone, API_EXAM_LIST]).map(load));
     if (run !== sequence) return;
     if (results.every(r => r.status === 'rejected')) {
@@ -536,6 +541,12 @@
     app = vue.createApp(homework ? _sfc_main$2 : _sfc_main);
     app.use(ui).mount($('main'));
   }
+  dialog.onclick = event => {
+    if (event.target !== dialog) return;
+    const box = dialog.getBoundingClientRect();
+    const { clientX: x, clientY: y } = event;
+    if (x < box.left || x > box.right || y < box.top || y > box.bottom) dialog.close();
+  };
   $('#close').onclick = () => dialog.close();
   $('nav button').onclick = () => openList(true);
   $('nav button:last-child').onclick = () => openList(false);
