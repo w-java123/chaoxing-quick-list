@@ -1,6 +1,6 @@
 # 一键查看学习通作业 / 考试
 
-在学习通网页版集中查看作业和考试。未完成项优先，剩余时间不足或等于 24 小时会标红。老师误发的作业、只需组长提交的作业都可以单独隐藏。
+在学习通网页版集中查看作业和考试。作业和考试每次打开都默认显示「未完成」，即使数量为 0 也不自动切换到「全部」，剩余时间不足或等于 24 小时会标红。老师误发的作业、只需组长提交的作业都可以单独隐藏。
 
 **[安装或更新脚本](https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js)** · [反馈问题](https://github.com/w-java123/chaoxing-quick-list/issues)
 

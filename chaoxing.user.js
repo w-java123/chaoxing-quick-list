@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.3.1
+// @version      1.3.2
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -530,7 +530,7 @@
         ? !/待批|已交|已提交|已完成|已批|过期|截止|已结束/.test(item.status) && (item.uncommitted || /未交|未提交|未完成|打回|重做/.test(item.status) || !item.status)
         : !item.finished && !item.expired && !/已结束|已提交|已交卷/.test(item.status)
     })).sort((a,b) => Number(b.pending) - Number(a.pending) || minutes(a) - minutes(b));
-    filter.value = pending.value.length ? 'pending' : 'all';
+    filter.value = 'pending';
     updateFilters();
     $('.tools').hidden = false;
     app = vue.createApp(homework ? _sfc_main$2 : _sfc_main);
