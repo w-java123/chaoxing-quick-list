@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.3.3
+// @version      1.3.4
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -252,8 +252,27 @@
     return '暂无记录';
   }
 
+  const statusMarks = [
+    [/打回|退回|重做|重交/, '↶', '#a13c09', '#ffead8'],
+    [/未提交|未交/, '!', '#b42332', '#ffe9ed'],
+    [/未完成|待提交/, '○', '#a75305', '#fff4df'],
+    [/待批|批阅中|待评/, '◷', '#7140b7', '#f2eaff'],
+    [/已批|已评/, '◎', '#106571', '#ddf6f8'],
+    [/已完成|已作答/, '✓', '#087548', '#def7eb'],
+    [/已提交|已交/, '↑', '#126c95', '#e2f5ff'],
+    [/未开始|待开始/, '◇', '#4951ae', '#ebedff'],
+    [/进行中|答题中/, '▶', '#175bc4', '#e6f0ff'],
+    [/已过期|已截止|逾期/, '×', '#a32a60', '#ffe7f2'],
+    [/已结束/, '■', '#48556a', '#e9eef5']
+  ];
+
   function statusCell({ item }) {
-    return vue.h('span', { class: item.pending ? 'status pending' : 'status' }, item.status || '未标明');
+    const text = item.status?.trim() || '未标明';
+    const [, mark, color, background] = statusMarks.find(([pattern]) => pattern.test(text))
+      || [null, '?', '#536682', '#eff3f8'];
+    return vue.h('span', { class: 'status', style: { color, background } }, [
+      vue.h('b', { 'aria-hidden': 'true' }, mark), text
+    ]);
   }
 
   function toggleIgnored(item) {
@@ -407,9 +426,7 @@
       .time{font-variant-numeric:tabular-nums;color:#354962}
       .urgent{font-weight:600;color:#c23325}
       .status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:13px;border-radius:20px;padding:3px 10px;background:#eff3f8;color:#536682}
-      .status:before{content:'';width:6px;height:6px;background:currentColor;border-radius:50%}
-      .pending{background:#fff4e2;color:#a75305}
-      .pending:before{background:#f49b21}
+      .status b{font:700 15px/1 "Segoe UI Symbol",sans-serif;text-align:center;width:14px}
       .v-data-table th .v-icon{display:none}
       th[aria-sort=ascending]:after{content:' ↑'}
       th[aria-sort=descending]:after{content:' ↓'}
