@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.3.4
+// @version      1.3.5
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
 // @downloadURL  https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
-// @description  按需查看作业和考试，可在本机忽略或恢复单份作业。
+// @description  按需查看作业和考试，支持按科目筛选，可在本机忽略或恢复单份作业。
 // @match        https://i.chaoxing.com/*
 // @match        https://i.mooc.chaoxing.com/*
 // @match        https://mooc2-ans.chaoxing.com/*
@@ -52,6 +52,37 @@
         }
       });
     });
+  }
+
+  function requestJson(url) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 15000, onerror: reject, ontimeout: reject, onabort: reject,
+        onload(res) {
+          if (res.status !== 200) return reject();
+          try {
+            resolve(JSON.parse(res.responseText));
+          } catch (error) {
+            reject(error);
+          }
+        }
+      });
+    });
+  }
+
+  function extractCourseNames(data) {
+    if (!data || !Array.isArray(data.channelList)) throw Error('未识别课程列表');
+    const names = new Map();
+    for (const channel of data.channelList) {
+      const courses = channel?.content?.course?.data;
+      if (!Array.isArray(courses)) continue;
+      for (const course of courses) {
+        const id = String(course?.id || '').trim();
+        const name = String(course?.name || '').trim();
+        if (id && name) names.set(id, name);
+      }
+    }
+    return names;
   }
 
   function extractTasks(doc = document) {
@@ -212,14 +243,23 @@
   const API_VISIT_COURSE = "https://mooc1.chaoxing.com/visit/stucoursemiddle?ismooc2=1";
   const API_EXAM_LIST = "https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examlist?edition=1&nohead=0&fid=";
   const API_OPEN_EXAM = "https://mooc1-api.chaoxing.com/exam-ans/exam/test/examcode/examnotes";
+  const API_COURSES = "https://mooc1-api.chaoxing.com/mycourse/backclazzdata?view=json&mcode=";
+  const UNKNOWN_COURSE = "未识别科目";
 
+  let courseNames = new Map();
   const rows = vue.shallowRef([]);
   const filter = vue.ref('pending');
+  const courseFilter = vue.ref('');
   const search = vue.ref('');
-  const active = vue.computed(() => rows.value.filter(item => !item.ignored));
+  const courseOf = item => String(courseNames.get(String(item.courseId || '')) || item.course || '').trim();
+  const scopedRows = vue.computed(() => courseFilter.value
+    ? rows.value.filter(item => (courseOf(item) || UNKNOWN_COURSE) === courseFilter.value)
+    : rows.value);
+  const active = vue.computed(() => scopedRows.value.filter(item => !item.ignored));
   const pending = vue.computed(() => active.value.filter(item => item.pending));
+  const ignored = vue.computed(() => scopedRows.value.filter(item => item.ignored));
   const visible = vue.computed(() => {
-    if (filter.value === 'ignored') return rows.value.filter(item => item.ignored);
+    if (filter.value === 'ignored') return ignored.value;
     return filter.value === 'pending' ? pending.value : active.value;
   });
 
@@ -247,6 +287,7 @@
 
   function emptyText() {
     if (search.value) return '没有匹配的结果，换个关键词试试';
+    if (courseFilter.value) return '该科目下暂无记录';
     if (filter.value === 'ignored') return '还没有忽略的作业';
     if (filter.value === 'pending') return '暂无未完成项';
     return '暂无记录';
@@ -400,8 +441,12 @@
       .tools span{font:600 12px/20px system-ui;background:#f1f4f8;border-radius:6px;padding:0 6px}
       .tools button[aria-pressed=true] span{background:#e8efff}
       .tools [hidden],.tools[hidden],footer:empty,section:empty{display:none}
-      .tools label{display:flex;align-items:center;gap:8px;border:1px solid #dce3ed;background:#f8fafc;color:#70819a;border-radius:9px;height:36px;width:244px;padding:0 12px;margin-left:auto}
+      .tools label{display:flex;align-items:center;gap:8px;border:1px solid #dce3ed;background:#f8fafc;color:#70819a;border-radius:9px;height:36px;width:230px;padding:0 12px;margin-left:auto}
+      .tools label.search{width:244px;margin-left:0}
       .tools label:focus-within{outline:2px solid #85b5ff;background:white}
+      .tools .subject{position:relative}
+      .tools .subject:after{content:'⌄';position:absolute;right:12px;top:4px;font-size:15px;color:#70819a;pointer-events:none}
+      .tools select{appearance:none;font:inherit;outline:none;border:0;background:transparent;min-width:0;width:100%;color:#172c42;cursor:pointer;padding:0 20px 0 0;text-overflow:ellipsis}
       input[type=search]{font:inherit;outline:none;min-width:0;width:100%;color:#172c42}
       section{padding:24px}
       footer{padding:10px 24px;background:#fff7e6;color:#83480b}
@@ -447,7 +492,9 @@
       }
       @media(max-width:630px){
         .tools{gap:0;justify-content:space-between;padding-bottom:12px}
-        .tools label{width:100%}
+        .tools label,.tools label.search{width:100%;margin-left:auto}
+        .tools label.search{margin-left:0}
+        .tools label+label{margin-top:8px}
         .tools button{height:44px;margin-bottom:10px;font-size:13px}
         header{gap:8px;padding:14px}
         strong{font-size:18px}
@@ -457,17 +504,30 @@
     </style>
     <nav><button>${book}查看作业</button><button>${paper}查看考试</button></nav>
     <dialog aria-labelledby="title"><header><strong id="title"></strong><button id="switch"></button><a target="_blank" rel="noopener noreferrer">学习通原页 ↗</a><button id="close" aria-label="关闭">${icon('M6 6l12 12M18 6 6 18')}</button></header>
-      <div class="tools"><button id="pending"></button><button id="all"></button><button id="ignored"></button><label>${icon('M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6')}<input type="search" aria-label="搜索"></label></div>
+      <div class="tools"><button id="pending"></button><button id="all"></button><button id="ignored"></button><label class="subject">${icon('M3 5h18M6 12h12M10 19h4')}<select aria-label="按科目筛选"></select></label><label class="search">${icon('M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6')}<input type="search" aria-label="搜索"></label></div>
       <section></section><main></main><footer></footer></dialog>`;
   const $ = css => root.querySelector(css);
   const dialog = $('dialog');
   const input = $('input');
+  const courseSelect = $('select');
   const ui = Vuetify.createVuetify();
   const style = document.createElement('style');
   style.textContent = GM_getResourceText('vuetifyCSS') + ui.theme.styles.value;
   root.prepend(style);
 
   function updateFilters() {
+    const names = [...new Set(rows.value.map(courseOf).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    if (rows.value.some(item => !courseOf(item))) names.push(UNKNOWN_COURSE);
+    if (!names.includes(courseFilter.value)) courseFilter.value = '';
+    courseSelect.replaceChildren();
+    for (const [value, text] of [['', '全部科目'], ...names.map(name => [name, name])]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      courseSelect.append(option);
+    }
+    courseSelect.value = courseFilter.value;
     function label(id, text, count) {
       const badge = document.createElement('span');
       badge.textContent = count;
@@ -475,7 +535,7 @@
     }
     label('#pending', '未完成', pending.value.length);
     label('#all', '全部', active.value.length);
-    label('#ignored', '已忽略', rows.value.length - active.value.length);
+    label('#ignored', '已忽略', ignored.value.length);
     for (const button of root.querySelectorAll('.tools button')) {
       button.setAttribute('aria-pressed', button.id === filter.value);
     }
@@ -484,6 +544,11 @@
     $('.v-table__wrapper')?.scrollTo(0, 0);
   }
   input.oninput = () => { search.value = input.value.trim(); resetScroll(); };
+  courseSelect.onchange = () => {
+    courseFilter.value = courseSelect.value;
+    updateFilters();
+    resetScroll();
+  };
   for (const button of root.querySelectorAll('.tools button')) {
     button.onclick = () => {
       filter.value = button.id;
@@ -501,6 +566,10 @@
     return source === phone ? extractExams(doc) : extractExamsFromTable(doc);
   }
 
+  async function loadCourseNames() {
+    return extractCourseNames(await requestJson(API_COURSES));
+  }
+
   let sequence = 0;
   let app;
   async function openList(homework) {
@@ -513,6 +582,7 @@
     $('header').insertAdjacentHTML('afterbegin', homework ? book : paper);
     $('#title').textContent = homework ? '作业列表' : '考试列表';
     search.value = input.value = '';
+    courseFilter.value = '';
     input.placeholder = homework ? '搜索作业或课程' : '搜索考试';
     $('section').textContent = '正在读取…';
     $('footer').textContent = '';
@@ -520,14 +590,22 @@
     $('#switch').textContent = homework ? '切换到考试' : '切换到作业';
     $('#switch').onclick = () => openList(!homework);
     if (!dialog.open) dialog.showModal();
-    const results = await Promise.allSettled((homework ? [work] : [phone, API_EXAM_LIST]).map(load));
+    const sources = homework ? [work] : [phone, API_EXAM_LIST];
+    const [results, courseResult] = await Promise.all([
+      Promise.allSettled(sources.map(load)),
+      Promise.allSettled([loadCourseNames()]).then(([result]) => result)
+    ]);
     if (run !== sequence) return;
     if (results.every(r => r.status === 'rejected')) {
       $('section').textContent = '无法读取列表，请确认已登录学习通，或打开原页核对。';
       return;
     }
     $('section').textContent = '';
-    if (results.some(r => r.status === 'rejected')) $('footer').textContent = '部分考试来源读取失败，请核对原页。';
+    const notes = [];
+    if (results.some(r => r.status === 'rejected')) notes.push('部分考试来源读取失败，请核对原页。');
+    if (courseResult?.status === 'rejected') notes.push(homework ? '科目名称读取失败，暂用列表简称筛选。' : '科目名称读取失败，暂不能按科目筛选。');
+    $('footer').textContent = notes.join(' ');
+    courseNames = courseResult.status === 'fulfilled' ? courseResult.value : new Map();
     if (homework) {
       const uid = document.cookie.match(/(?:^|;\s*)_uid=(\d+)/)?.[1] || 'local';
       rows.value = results[0].value.map(item => {
