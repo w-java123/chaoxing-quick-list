@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.3
+// @version      1.4.4
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -368,28 +368,46 @@
     }
   }
 
+  function normalizeWorkTitle(value) {
+    return String(value || '')
+      .replace(/\s+/g, '')
+      .toLowerCase()
+      .replace(/（/g, '(').replace(/）/g, ')')
+      .replace(/【/g, '[').replace(/】/g, ']')
+      .replace(/：/g, ':').replace(/，/g, ',')
+      .replace(/。/g, '.').replace(/．/g, '.')
+      .replace(/[－—–]/g, '-');
+  }
+
   function workTitleOfLi(li) {
-    const aria = li.getAttribute?.('aria-label') || '';
-    if (aria) {
-      let ariaTitle = aria.split(/[;；\n]/)[0].trim();
-      ariaTitle = ariaTitle.replace(/^作业名称[:：]\s*/, '').replace(/\s*作业状态[:：].*$/, '').trim();
-      if (ariaTitle && ariaTitle !== '作业') return ariaTitle;
-    }
-    for (const selector of ['.overHidden2', '.tit', 'p', 'a', 'h3', 'h4']) {
+    for (const selector of ['p.overHidden2', '.overHidden2', '.tit', 'p', 'a', 'h3', 'h4']) {
       const node = li.querySelector?.(selector);
       const text = (node?.textContent || '').trim();
-      if (text) return text;
+      if (text && text !== '作业') return text;
+    }
+    const aria = li.getAttribute?.('aria-label') || '';
+    if (aria) {
+      let ariaTitle = '';
+      if (/^作业名称/.test(aria)) {
+        const statusIdx = aria.lastIndexOf('作业状态');
+        ariaTitle = aria.slice('作业名称'.length, statusIdx > 0 ? statusIdx : undefined);
+      } else if (/[;；\n]/.test(aria)) {
+        ariaTitle = aria.split(/[;；\n]/)[0];
+      } else if (!/^(未交|未提交|待提交|待批阅|已完成|已提交|待完成|已过期)$/.test(aria.trim())) {
+        ariaTitle = aria;
+      }
+      ariaTitle = ariaTitle.replace(/^[:：]\s*/, '').trim();
+      if (ariaTitle && ariaTitle !== '作业') return ariaTitle;
     }
     const clean = (li.textContent || '').trim();
     return clean && clean !== '作业' ? clean : '';
   }
 
   function pickDirectUrlFromWorkList(doc, item, workId) {
-    const compact = value => String(value || '').replace(/\s+/g, '').toLowerCase();
-    const targetTitle = compact(item?.title);
+    const targetTitle = normalizeWorkTitle(item?.title);
     const items = doc.querySelectorAll('div.bottomList > ul > li, li[data], .work-list li, ul.bottomList li, li');
-    let exactIdFallback = '';
-    const titleMatches = [];
+    const candidates = [];
+    const seen = new Set();
     for (const li of items) {
       let candidateUrl = li.getAttribute('data')
         || li.querySelector('[data]')?.getAttribute('data')
@@ -401,39 +419,45 @@
       }
       if (!candidateUrl || (!/work/i.test(candidateUrl) && !/doHomeWork/i.test(candidateUrl))) continue;
       const normalized = normalizeChaoxingUrl(candidateUrl, 'https://mooc1.chaoxing.com');
-      if (workId && /^\d+$/.test(workId) && hasExactWorkIdParam(normalized, workId)) {
-        if (/dowork|doHomeWorkNew|work\/view|work\/task/i.test(normalized)) return normalized;
-        if (!exactIdFallback) exactIdFallback = normalized;
-      }
-      if (!targetTitle) continue;
-      const titleText = workTitleOfLi(li);
-      const titleKey = compact(titleText);
-      const cleanText = compact(li.textContent);
-      const ariaStatus = `${li.getAttribute('aria-label') || ''} ${li.textContent || ''}`;
-      if (titleKey && titleKey === targetTitle) {
-        titleMatches.push({ url: normalized, exact: true, ariaStatus });
-      } else if (cleanText.includes(targetTitle)) {
-        titleMatches.push({ url: normalized, exact: false, ariaStatus });
-      }
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      const titleKey = normalizeWorkTitle(workTitleOfLi(li));
+      const cleanText = normalizeWorkTitle(li.textContent);
+      const statusText = `${li.getAttribute('aria-label') || ''} ${li.textContent || ''}`;
+      const isWorkLink = /dowork|doHomeWorkNew|work\/view|work\/task/i.test(normalized);
+      const idMatch = !!(workId && /^\d+$/.test(workId) && hasExactWorkIdParam(normalized, workId));
+      candidates.push({
+        url: normalized,
+        titleKey,
+        cleanText,
+        statusText,
+        isWorkLink,
+        idMatch,
+        titleExact: !!targetTitle && titleKey === targetTitle,
+        titleLoose: !!targetTitle && !!targetTitle && cleanText.includes(targetTitle)
+      });
     }
-    if (exactIdFallback) return exactIdFallback;
-    const dedupe = matches => {
-      const byUrl = new Map();
-      for (const match of matches) if (!byUrl.has(match.url)) byUrl.set(match.url, match);
-      return [...byUrl.values()];
-    };
-    let exactMatches = dedupe(titleMatches.filter(match => match.exact));
-    if (exactMatches.length > 1 && typeof item?.uncommitted === 'boolean') {
+    const filterStatus = matches => {
+      if (matches.length <= 1 || typeof item?.uncommitted !== 'boolean') return matches;
       const pendingRe = /未交|未提交|未完成|待完成|待提交/;
       const doneRe = /已交|已提交|已完成|待批阅/;
-      const filtered = exactMatches.filter(match => item.uncommitted ? pendingRe.test(match.ariaStatus) : doneRe.test(match.ariaStatus));
-      if (filtered.length > 0) exactMatches = filtered;
+      const filtered = matches.filter(match => item.uncommitted ? pendingRe.test(match.statusText) : doneRe.test(match.statusText));
+      return filtered.length > 0 ? filtered : matches;
+    };
+    const preferWorkLink = matches => matches.filter(match => match.isWorkLink);
+    const exactTitle = filterStatus(preferWorkLink(candidates.filter(match => match.titleExact)));
+    if (exactTitle.length === 1) return exactTitle[0].url;
+    if (exactTitle.length > 1) {
+      const withId = exactTitle.filter(match => match.idMatch);
+      if (withId.length === 1) return withId[0].url;
+      return '';
     }
-    if (exactMatches.length === 1) return exactMatches[0].url;
-    if (exactMatches.length === 0) {
-      const looseMatches = dedupe(titleMatches);
-      if (looseMatches.length === 1) return looseMatches[0].url;
-    }
+    const idMatches = preferWorkLink(candidates.filter(match => match.idMatch));
+    const safeIdMatches = idMatches.filter(match => !match.titleKey || !targetTitle || match.titleKey === targetTitle);
+    const usableIdMatches = safeIdMatches.length > 0 ? safeIdMatches : idMatches.filter(match => !match.titleKey);
+    if (usableIdMatches.length === 1) return usableIdMatches[0].url;
+    const looseMatches = preferWorkLink(candidates.filter(match => match.titleLoose && !match.idMatch));
+    if (looseMatches.length === 1) return looseMatches[0].url;
     return '';
   }
 
