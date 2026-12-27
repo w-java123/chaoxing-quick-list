@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.1
+// @version      1.4.2
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
 // @downloadURL  https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
-// @description  按需查看作业和考试，支持按文件夹与科目筛选，可拖动入口，可在本机忽略或恢复单份作业。
+// @description  按需查看作业和考试，支持按文件夹与科目筛选，可拖动入口，作业可直达答题页，可在本机忽略或恢复单份作业。
 // @icon         https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/icon.png
 // @match        https://i.chaoxing.com/*
 // @match        https://i.mooc.chaoxing.com/*
@@ -27,6 +27,7 @@
 // @grant        GM_setValue
 // @connect      mooc1-api.chaoxing.com
 // @connect      mooc1.chaoxing.com
+// @connect      mooc2-ans.chaoxing.com
 // @noframes
 // @run-at       document-end
 // ==/UserScript==
@@ -71,6 +72,49 @@
     });
   }
 
+  function requestHtml(url, referer = '') {
+    return new Promise((resolve) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 12000,
+        headers: referer ? { Referer: referer } : undefined,
+        onload(res) {
+          resolve({
+            ok: res.status >= 200 && res.status < 300,
+            finalUrl: res.finalUrl || url,
+            text: res.responseText || ''
+          });
+        },
+        onerror: () => resolve({ ok: false, finalUrl: url, text: '' }),
+        ontimeout: () => resolve({ ok: false, finalUrl: url, text: '' })
+      });
+    });
+  }
+
+  function normalizeChaoxingUrl(rawUrl, baseUrl = 'https://mooc1.chaoxing.com') {
+    if (!rawUrl) return '';
+    try {
+      return new URL(String(rawUrl).replace(/&amp;/g, '&'), baseUrl).href;
+    } catch (error) {
+      return String(rawUrl);
+    }
+  }
+
+  function extractWorkEncFromHtml(html) {
+    if (!html) return '';
+    const match = html.match(/id=["']workEnc["'][^>]*value=["']([^"']+)["']/i)
+      || html.match(/value=["']([^"']+)["'][^>]*id=["']workEnc["']/i)
+      || html.match(/workEnc["']?\s*[:=]\s*["']([a-zA-Z0-9]+)["']/i)
+      || html.match(/[?&]enc=([a-zA-Z0-9]{16,})/i);
+    return match?.[1] || '';
+  }
+
+  function extractStudentEncFromHtml(html) {
+    if (!html) return '';
+    const match = html.match(/id=["']enc["'][^>]*value=["']([^"']+)["']/i)
+      || html.match(/value=["']([^"']+)["'][^>]*id=["']enc["']/i);
+    return match?.[1] || '';
+  }
+
   function extractCourseData(data) {
     if (!data || !Array.isArray(data.channelList)) throw Error('未识别课程列表');
     const names = new Map();
@@ -91,23 +135,29 @@
     }
     const courseFolders = new Map();
     const classFolders = new Map();
+    const cpiByClass = new Map();
     for (const channel of data.channelList) {
       const content = channel?.content;
       const courses = content?.course?.data;
       if (!Array.isArray(courses)) continue;
       const folderName = folderNames.get(String(channel.cfid ?? '').trim()) || '';
       const clazzId = String(content?.id ?? channel.key ?? '').trim();
+      const cpi = String(content?.cpi ?? channel?.cpi ?? '').trim();
       for (const course of courses) {
         const id = String(course?.id || '').trim();
         const name = String(course?.name || '').trim();
         if (!id) continue;
         if (name && !names.has(id)) names.set(id, name);
+        if (cpi) {
+          if (clazzId) cpiByClass.set(id + ':' + clazzId, cpi);
+          if (!cpiByClass.has(id)) cpiByClass.set(id, cpi);
+        }
         if (!folderName) continue;
         if (!courseFolders.has(id)) courseFolders.set(id, folderName);
         if (clazzId) classFolders.set(id + ':' + clazzId, folderName);
       }
     }
-    return { names, folders, courseFolders, classFolders };
+    return { names, folders, courseFolders, classFolders, cpiByClass };
   }
 
   function extractTasks(doc = document) {
@@ -272,11 +322,164 @@
   const UNKNOWN_COURSE = "未识别科目";
   const UNGROUPED = "__ungrouped__";
   const UNGROUPED_LABEL = "未分组";
+  const homeworkEncCache = new Map();
+  const homeworkListCache = new Map();
+  const directHomeworkCache = new Map();
 
   let courseNames = new Map();
   let courseFolders = new Map();
   let classFolders = new Map();
+  let cpiByClass = new Map();
   let folders = [];
+
+  function hasExactWorkIdParam(normalizedUrl, workId) {
+    if (!normalizedUrl || !workId) return false;
+    try {
+      const parsed = new URL(normalizedUrl);
+      for (const param of ['workId', 'workid', 'work_id', 'taskrefId', 'workRelationId']) {
+        if (parsed.searchParams.get(param) === workId) return true;
+      }
+      const escaped = workId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const nestedRe = new RegExp('(?:workId|workid|work_id|taskrefId|workRelationId)(?:=|%3D)' + escaped + '(?:&|%26|$)', 'i');
+      return nestedRe.test(normalizedUrl);
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function pickDirectUrlFromWorkList(doc, item, workId) {
+    const targetTitle = String(item?.title || '').replace(/\s+/g, '').trim();
+    const items = doc.querySelectorAll('li, .bottomList ul li, .work-list li');
+    let exactIdFallback = '';
+    const titleMatches = [];
+    for (const li of items) {
+      let candidateUrl = li.getAttribute('data')
+        || li.querySelector('[data]')?.getAttribute('data')
+        || li.querySelector('a[href*="work"], a[href*="doHomeWork"]')?.getAttribute('href')
+        || '';
+      if (!candidateUrl && li.innerHTML) {
+        const urlInHtml = li.innerHTML.match(/(?:https?:)?\/\/[^"'\s<>)]*work[^"'\s<>)]*/i);
+        if (urlInHtml?.[0]) candidateUrl = urlInHtml[0];
+      }
+      if (!candidateUrl || (!/work/i.test(candidateUrl) && !/doHomeWork/i.test(candidateUrl))) continue;
+      const normalized = normalizeChaoxingUrl(candidateUrl, 'https://mooc1.chaoxing.com');
+      if (workId && /^\d+$/.test(workId) && hasExactWorkIdParam(normalized, workId)) {
+        if (/dowork|doHomeWorkNew|work\/view|work\/task/i.test(normalized)) return normalized;
+        if (!exactIdFallback) exactIdFallback = normalized;
+      }
+      if (!targetTitle) continue;
+      const titleNodeText = (li.querySelector?.('.overHidden2, .tit, p, a, h3, h4')?.textContent || '').replace(/\s+/g, '').trim();
+      const cleanText = (li.textContent || '').replace(/\s+/g, '').trim();
+      if (titleNodeText && titleNodeText === targetTitle) {
+        titleMatches.push({ url: normalized, exact: true });
+      } else if (cleanText.includes(targetTitle)) {
+        titleMatches.push({ url: normalized, exact: false });
+      }
+    }
+    if (exactIdFallback) return exactIdFallback;
+    const exactMatches = [...new Set(titleMatches.filter(match => match.exact).map(match => match.url))];
+    if (exactMatches.length === 1) return exactMatches[0];
+    if (exactMatches.length === 0) {
+      const looseMatches = [...new Set(titleMatches.map(match => match.url))];
+      if (looseMatches.length === 1) return looseMatches[0];
+    }
+    return '';
+  }
+
+  async function resolveDirectHomeworkUrl(item, fallbackUrl) {
+    const courseId = String(item?.courseId || '').trim();
+    const classId = String(item?.clazzId || item?.classId || '').trim();
+    if (!courseId || !classId) return fallbackUrl;
+    const taskKey = [courseId, classId, item?.workId || '', item?.title || ''].join('|');
+    if (directHomeworkCache.has(taskKey)) return directHomeworkCache.get(taskKey);
+    const courseKey = courseId + '_' + classId;
+    try {
+      const cpi = String(item?.cpi || cpiByClass.get(courseId + ':' + classId) || cpiByClass.get(courseId) || '').trim();
+      let cached = homeworkEncCache.get(courseKey) || {};
+      let { stuenc = '', workEnc = '', directFrameSrc = '', finalStuUrl = '' } = cached;
+      const middleUrl = `https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ismooc2=1&v=2`;
+      const stuFallbackUrl = `https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s`;
+
+      if (!workEnc && !directFrameSrc) {
+        const middleRes = await requestHtml(middleUrl);
+        finalStuUrl = middleRes.ok && middleRes.finalUrl ? middleRes.finalUrl : stuFallbackUrl;
+        let courseHtml = middleRes.text || '';
+        let followedLegacy = false;
+        if (/\/mooc2-ans-vue\/fanyav3\/stu/i.test(finalStuUrl)) {
+          try {
+            const legacyUrl = new URL('/mooc2-ans/mycourse/stu', new URL(finalStuUrl).origin);
+            legacyUrl.searchParams.set('courseid', courseId);
+            legacyUrl.searchParams.set('clazzid', classId);
+            legacyUrl.searchParams.set('v', '2');
+            legacyUrl.searchParams.set('pageHeader', '-1');
+            legacyUrl.searchParams.set('hideHead', '0');
+            legacyUrl.searchParams.set('forceMooc2', 'true');
+            const legacyRes = await requestHtml(legacyUrl.href, finalStuUrl);
+            if (legacyRes.ok && legacyRes.text) {
+              finalStuUrl = legacyRes.finalUrl || legacyUrl.href;
+              courseHtml = legacyRes.text;
+              followedLegacy = true;
+            }
+          } catch (error) { }
+        }
+        const frameMatch = courseHtml.match(/<iframe[^>]+src=["']([^"']*\/work\/[^"']+)["']/i);
+        if (frameMatch?.[1]) {
+          directFrameSrc = normalizeChaoxingUrl(frameMatch[1], 'https://mooc1.chaoxing.com');
+        }
+        try {
+          stuenc = new URL(finalStuUrl).searchParams.get('enc') || '';
+        } catch (error) { }
+        if (!stuenc) stuenc = extractStudentEncFromHtml(courseHtml);
+        workEnc = extractWorkEncFromHtml(courseHtml);
+        if (!workEnc && !directFrameSrc && !followedLegacy) {
+          const stuRes = await requestHtml(/\/fanyav3\/stu/i.test(finalStuUrl) || !finalStuUrl.startsWith('http') ? stuFallbackUrl : finalStuUrl, middleUrl);
+          const stuHtml = stuRes.text || '';
+          if (!stuenc && stuRes.finalUrl) {
+            try { stuenc = new URL(stuRes.finalUrl).searchParams.get('enc') || ''; } catch (error) { }
+          }
+          if (!stuenc) stuenc = extractStudentEncFromHtml(stuHtml);
+          workEnc = extractWorkEncFromHtml(stuHtml);
+        }
+        if (workEnc || directFrameSrc) {
+          homeworkEncCache.set(courseKey, { stuenc, workEnc, directFrameSrc, finalStuUrl });
+        }
+      }
+
+      if (!directFrameSrc && !workEnc) return fallbackUrl;
+      const workListUrl = directFrameSrc
+        || `https://mooc1.chaoxing.com/mooc2/work/list?courseId=${encodeURIComponent(courseId)}&classId=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s${stuenc ? `&stuenc=${encodeURIComponent(stuenc)}` : ''}&enc=${encodeURIComponent(workEnc)}`;
+      let workPromise = homeworkListCache.get(courseKey);
+      if (!workPromise) {
+        workPromise = (async () => {
+          let workRes = await requestHtml(workListUrl, finalStuUrl || middleUrl);
+          if (!workRes.ok || !workRes.text) {
+            const altUrl = `https://mooc2-ans.chaoxing.com/mooc2/work/list?courseId=${encodeURIComponent(courseId)}&classId=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s${stuenc ? `&stuenc=${encodeURIComponent(stuenc)}` : ''}&enc=${encodeURIComponent(workEnc)}`;
+            workRes = await requestHtml(altUrl, finalStuUrl || middleUrl);
+          }
+          return workRes;
+        })();
+        homeworkListCache.set(courseKey, workPromise);
+      }
+      const workRes = await workPromise;
+      if (!workRes.ok || !workRes.text) {
+        homeworkListCache.delete(courseKey);
+        return fallbackUrl;
+      }
+      if (workRes.finalUrl && (/dowork/i.test(workRes.finalUrl) || /\/work\/view/i.test(workRes.finalUrl) || /doHomeWorkNew/i.test(workRes.finalUrl) || /\/work\/task/i.test(workRes.finalUrl))) {
+        directHomeworkCache.set(taskKey, workRes.finalUrl);
+        return workRes.finalUrl;
+      }
+      const doc = new DOMParser().parseFromString(workRes.text, 'text/html');
+      const directUrl = pickDirectUrlFromWorkList(doc, item, String(item?.workId || '').trim());
+      if (directUrl) {
+        directHomeworkCache.set(taskKey, directUrl);
+        return directUrl;
+      }
+    } catch (error) {
+      console.warn('[作业直达] 解析直达链接失败，回退课程页:', error);
+    }
+    return fallbackUrl;
+  }
   const rows = vue.shallowRef([]);
   const filter = vue.ref('pending');
   const folderFilter = vue.ref('');
@@ -381,7 +584,9 @@
         { key: "action", title: "操作", sortable: false },
         { key: "ignore", title: "", sortable: false }
       ];
+      const resolvingKey = vue.ref('');
       const getCourseLinkHref = (item) => {
+        if (item.detailUrl) return item.detailUrl;
         const courseId = item.courseId;
         const clazzId = item.clazzId;
         const requestUrl = new URL(API_VISIT_COURSE);
@@ -389,6 +594,41 @@
         requestUrl.searchParams.append("clazzid", clazzId);
         requestUrl.searchParams.append("pageHeader", "8");
         return requestUrl.href;
+      };
+      const taskKeyOf = item => item.key || [item.courseId, item.clazzId, item.workId, item.title].join('|');
+      const rememberDetailUrl = (item, url) => {
+        rows.value = rows.value.map(row => ((item.key && row.key === item.key) || (!item.key && row === item))
+          ? { ...row, detailUrl: url }
+          : row);
+      };
+      const openHomework = async (event, item) => {
+        if (item.detailUrl || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (resolvingKey.value) return;
+        const fallbackUrl = getCourseLinkHref(item);
+        const taskKey = taskKeyOf(item);
+        const popupWin = window.open('about:blank', '_blank');
+        if (!popupWin) {
+          $('footer').textContent = '弹出窗口被浏览器拦截，请允许学习通站点的弹出式窗口。';
+        }
+        resolvingKey.value = taskKey;
+        try {
+          const directUrl = await Promise.race([
+            resolveDirectHomeworkUrl(item, fallbackUrl),
+            new Promise(resolve => setTimeout(() => resolve(fallbackUrl), 9000))
+          ]);
+          const finalUrl = directUrl && directUrl !== '#' ? directUrl : fallbackUrl;
+          if (finalUrl !== fallbackUrl) rememberDetailUrl(item, finalUrl);
+          if (popupWin && !popupWin.closed) {
+            try { popupWin.opener = null; } catch (error) { }
+            popupWin.location.replace(finalUrl);
+          } else if (!popupWin) {
+            const opened = window.open(finalUrl, '_blank');
+            if (!opened) $('footer').textContent = '弹出窗口被浏览器拦截，请允许学习通站点的弹出式窗口。';
+          }
+        } finally {
+          resolvingKey.value = '';
+        }
       };
       return (_ctx, _cache) => {
         const _component_v_btn = vue.resolveComponent("v-btn");
@@ -404,10 +644,11 @@
               "item.leftTime": timeCell,
               "item.action": vue.withCtx(({ item }) => [
                 vue.createVNode(_component_v_btn, {
-                  variant: item.uncommitted ? "tonal" : "plain", color: "primary", href: getCourseLinkHref(item), target: "_blank", rel: "noopener noreferrer"
+                  variant: item.uncommitted ? "tonal" : "plain", color: "primary", href: getCourseLinkHref(item), target: "_blank", rel: "noopener noreferrer",
+                  loading: resolvingKey.value === taskKeyOf(item), onClick: event => openHomework(event, item)
                 }, {
                   default: vue.withCtx(() => [vue.createTextVNode(vue.toDisplayString(item.uncommitted ? "立即完成" : "查看详情"), 1)])
-                }, 1032, ["variant", "href"])
+                }, 1032, ["variant", "href", "loading"])
               ])
         });
       };
@@ -735,11 +976,12 @@
     $('footer').textContent = notes.join(' ');
     const courseData = courseResult.status === 'fulfilled'
       ? courseResult.value
-      : { names: new Map(), folders: [], courseFolders: new Map(), classFolders: new Map() };
+      : { names: new Map(), folders: [], courseFolders: new Map(), classFolders: new Map(), cpiByClass: new Map() };
     courseNames = courseData.names;
     folders = courseData.folders;
     courseFolders = courseData.courseFolders;
     classFolders = courseData.classFolders;
+    cpiByClass = courseData.cpiByClass || new Map();
     if (homework) {
       const uid = document.cookie.match(/(?:^|;\s*)_uid=(\d+)/)?.[1] || 'local';
       rows.value = results[0].value.map(item => {
