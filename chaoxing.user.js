@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.3.5
+// @version      1.4.0
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
 // @downloadURL  https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
-// @description  按需查看作业和考试，支持按科目筛选，可在本机忽略或恢复单份作业。
+// @description  按需查看作业和考试，支持按文件夹与科目筛选，可拖动入口，可在本机忽略或恢复单份作业。
+// @icon         https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/icon.png
 // @match        https://i.chaoxing.com/*
 // @match        https://i.mooc.chaoxing.com/*
 // @match        https://mooc2-ans.chaoxing.com/*
@@ -70,19 +71,43 @@
     });
   }
 
-  function extractCourseNames(data) {
+  function extractCourseData(data) {
     if (!data || !Array.isArray(data.channelList)) throw Error('未识别课程列表');
     const names = new Map();
+    const folderNames = new Map();
     for (const channel of data.channelList) {
-      const courses = channel?.content?.course?.data;
+      const content = channel?.content;
+      const name = typeof content?.folderName === 'string' ? content.folderName.trim() : '';
+      if (!name) continue;
+      const id = String(channel.key ?? channel.catalogId ?? content.cfid ?? '').trim();
+      if (id && !folderNames.has(id)) folderNames.set(id, name);
+    }
+    const folders = [];
+    const seenFolders = new Set();
+    for (const name of folderNames.values()) {
+      if (seenFolders.has(name)) continue;
+      seenFolders.add(name);
+      folders.push(name);
+    }
+    const courseFolders = new Map();
+    const classFolders = new Map();
+    for (const channel of data.channelList) {
+      const content = channel?.content;
+      const courses = content?.course?.data;
       if (!Array.isArray(courses)) continue;
+      const folderName = folderNames.get(String(channel.cfid ?? '').trim()) || '';
+      const clazzId = String(content?.id ?? channel.key ?? '').trim();
       for (const course of courses) {
         const id = String(course?.id || '').trim();
         const name = String(course?.name || '').trim();
-        if (id && name) names.set(id, name);
+        if (!id) continue;
+        if (name && !names.has(id)) names.set(id, name);
+        if (!folderName) continue;
+        if (!courseFolders.has(id)) courseFolders.set(id, folderName);
+        if (clazzId) classFolders.set(id + ':' + clazzId, folderName);
       }
     }
-    return names;
+    return { names, folders, courseFolders, classFolders };
   }
 
   function extractTasks(doc = document) {
@@ -245,16 +270,31 @@
   const API_OPEN_EXAM = "https://mooc1-api.chaoxing.com/exam-ans/exam/test/examcode/examnotes";
   const API_COURSES = "https://mooc1-api.chaoxing.com/mycourse/backclazzdata?view=json&mcode=";
   const UNKNOWN_COURSE = "未识别科目";
+  const UNGROUPED = "__ungrouped__";
+  const UNGROUPED_LABEL = "未分组";
 
   let courseNames = new Map();
+  let courseFolders = new Map();
+  let classFolders = new Map();
+  let folders = [];
   const rows = vue.shallowRef([]);
   const filter = vue.ref('pending');
+  const folderFilter = vue.ref('');
   const courseFilter = vue.ref('');
   const search = vue.ref('');
   const courseOf = item => String(courseNames.get(String(item.courseId || '')) || item.course || '').trim();
-  const scopedRows = vue.computed(() => courseFilter.value
-    ? rows.value.filter(item => (courseOf(item) || UNKNOWN_COURSE) === courseFilter.value)
+  const folderOf = item => {
+    const id = String(item.courseId || '').trim();
+    if (!id) return UNGROUPED;
+    const clazzId = String(item.clazzId || item.classId || '').trim();
+    return (clazzId && classFolders.get(id + ':' + clazzId)) || courseFolders.get(id) || UNGROUPED;
+  };
+  const folderRows = vue.computed(() => folderFilter.value
+    ? rows.value.filter(item => folderOf(item) === folderFilter.value)
     : rows.value);
+  const scopedRows = vue.computed(() => courseFilter.value
+    ? folderRows.value.filter(item => (courseOf(item) || UNKNOWN_COURSE) === courseFilter.value)
+    : folderRows.value);
   const active = vue.computed(() => scopedRows.value.filter(item => !item.ignored));
   const pending = vue.computed(() => active.value.filter(item => item.pending));
   const ignored = vue.computed(() => scopedRows.value.filter(item => item.ignored));
@@ -288,6 +328,7 @@
   function emptyText() {
     if (search.value) return '没有匹配的结果，换个关键词试试';
     if (courseFilter.value) return '该科目下暂无记录';
+    if (folderFilter.value) return '该文件夹下暂无记录';
     if (filter.value === 'ignored') return '还没有忽略的作业';
     if (filter.value === 'pending') return '暂无未完成项';
     return '暂无记录';
@@ -409,13 +450,17 @@
   const icon = path => '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' + path + '"/></svg>';
   const book = icon('M6 3h14v18H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3ZM3 18a3 3 0 0 1 3-3h14M8 3v12m4-7h4');
   const paper = icon('M14 3H5v18h14V8l-5-5v5h5M9 14l2 2 4-5');
+  const folderIcon = icon('M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Z');
+  const allIcon = icon('M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z');
+  const unfiledIcon = icon('M4 5h16v14H4zM4 13h5l1 2h4l1-2h5');
   root.innerHTML = `
     <style>
       :host{all:initial}
       dialog,nav{font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:#172c42}
       svg{width:18px;height:18px;flex:none}
       button{font:inherit;cursor:pointer}
-      nav{position:fixed;right:16px;bottom:13%;z-index:2147483646;display:grid;background:white;border:1px solid #dce5f3;border-radius:14px;box-shadow:0 5px 24px #15376624;padding:4px}
+      nav{position:fixed;right:16px;bottom:13%;z-index:2147483646;display:grid;background:white;border:1px solid #dce5f3;border-radius:14px;box-shadow:0 5px 24px #15376624;padding:4px;user-select:none;touch-action:none;cursor:grab}
+      nav.dragging{cursor:grabbing;box-shadow:0 8px 28px #15376640}
       nav button{display:flex;gap:7px;align-items:center;border-radius:10px;padding:10px 12px;color:#2355b8;font-weight:600}
       nav button:hover{background:#edf4ff}
       :focus-visible{outline:2px solid #427df5;outline-offset:-2px}
@@ -423,8 +468,8 @@
       dialog{position:fixed;inset:0;margin:auto;width:min(1040px,94vw);max-width:96vw;max-height:88vh;padding:0;border:0;border-radius:18px;overflow:hidden;box-shadow:0 22px 75px #0a284340;background:white;color:#172c42}
       dialog[open]{display:flex;flex-direction:column}
       dialog::backdrop{background:#13243d70}
-      header,footer,.tools{display:flex;align-items:center;gap:12px;padding:18px 24px;flex:none}
-      header{background:linear-gradient(110deg,#eef5ff,white 78%);padding-block:20px}
+      header,footer,.tools{display:flex;align-items:center;gap:12px;flex:none}
+      header{background:linear-gradient(110deg,#eef5ff,white 78%);padding:20px 24px}
       header>svg{width:40px;height:40px;padding:9px;background:#275ee1;color:white;border-radius:12px;box-shadow:0 3px 7px #1949a51c}
       strong{font-size:21px;letter-spacing:.5px;margin-right:auto}
       header a,footer{font-size:13px;color:#536a83;text-decoration:none}
@@ -434,15 +479,30 @@
       #switch:hover{background:#d6e6ff}
       @media(max-width:400px){header>svg{display:none}header a{font-size:12px}#switch{font-size:13px;padding:0 6px}}
       header button:hover{background:#dfe9fa}
-      .tools{flex-wrap:wrap;gap:24px;padding-block:0;border-bottom:1px solid #e3eaf4}
+      .body{display:flex;flex:1;min-height:0;overflow:hidden}
+      .content{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
+      .folders{width:196px;flex:none;display:flex;flex-direction:column;min-height:0;padding:14px 10px;background:#f7f9fd;border-right:1px solid #e3eaf4}
+      .folders[hidden]{display:none}
+      .folders h2{display:flex;align-items:center;gap:6px;margin:0 0 8px;padding:0 10px;font-size:12px;line-height:20px;font-weight:600;letter-spacing:.5px;color:#70819a}
+      .folders h2 svg{width:15px;height:15px}
+      .folder-list{display:flex;flex-direction:column;gap:2px;min-height:0;overflow:auto}
+      .folder-list button{display:flex;align-items:center;gap:8px;flex:none;width:100%;height:38px;padding:0 10px;border-radius:9px;color:#4b5f78;text-align:left;font-size:14px}
+      .folder-list button:hover{background:#eaf2ff}
+      .folder-list button[aria-pressed=true]{background:#e2edff;color:#1d55cc;font-weight:600}
+      .folder-list button svg{width:16px;height:16px;color:#6983a3}
+      .folder-list button[aria-pressed=true] svg{color:currentColor}
+      .folder-list .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .folder-list .count{min-width:22px;padding:0 6px;border-radius:10px;background:#e9eef6;color:#63758d;font:600 12px/20px system-ui;text-align:center}
+      .folder-list button[aria-pressed=true] .count{background:white;color:#1d55cc}
+      .tools{flex-wrap:wrap;gap:18px;padding:0 24px;border-bottom:1px solid #e3eaf4}
       .tools button{display:flex;align-items:center;gap:6px;height:56px;color:#55657d;border-bottom:3px solid transparent;padding-top:3px}
       .tools button:hover,.tools button[aria-pressed=true]{color:#2258d1}
       .tools button[aria-pressed=true]{border-color:currentColor;font-weight:600}
       .tools span{font:600 12px/20px system-ui;background:#f1f4f8;border-radius:6px;padding:0 6px}
       .tools button[aria-pressed=true] span{background:#e8efff}
       .tools [hidden],.tools[hidden],footer:empty,section:empty{display:none}
-      .tools label{display:flex;align-items:center;gap:8px;border:1px solid #dce3ed;background:#f8fafc;color:#70819a;border-radius:9px;height:36px;width:230px;padding:0 12px;margin-left:auto}
-      .tools label.search{width:244px;margin-left:0}
+      .tools label{display:flex;align-items:center;gap:8px;border:1px solid #dce3ed;background:#f8fafc;color:#70819a;border-radius:9px;height:36px;width:210px;padding:0 12px;margin-left:auto}
+      .tools label.search{width:230px;margin-left:0}
       .tools label:focus-within{outline:2px solid #85b5ff;background:white}
       .tools .subject{position:relative}
       .tools .subject:after{content:'⌄';position:absolute;right:12px;top:4px;font-size:15px;color:#70819a;pointer-events:none}
@@ -450,7 +510,7 @@
       input[type=search]{font:inherit;outline:none;min-width:0;width:100%;color:#172c42}
       section{padding:24px}
       footer{padding:10px 24px;background:#fff7e6;color:#83480b}
-      main{min-height:0;display:flex;flex-direction:column;overflow:hidden}
+      main{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
       .v-table{min-height:0;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#172c42}
       .v-table__wrapper{overflow:auto;overscroll-behavior:contain}
       .v-table .v-table__wrapper>table>thead>tr>th{height:42px;background:#f3f6fb;color:#526579;font-size:13px;white-space:nowrap}
@@ -477,6 +537,7 @@
       th[aria-sort=descending]:after{content:' ↓'}
       @media(max-width:900px){
         header,.tools{padding-inline:16px}
+        .folders{width:172px}
         .tools{gap:14px}
         .v-table__wrapper>table,.v-table tbody{display:block}
         .v-table thead{display:none}
@@ -490,6 +551,18 @@
         .v-table td:has(button){grid-area:3/3;justify-self:end}
         .v-table td[colspan]{grid-column:1/-1}
       }
+      @media(max-width:700px){
+        .body{flex-direction:column}
+        .folders{width:auto;padding:10px 14px;background:#f8fafd;border-right:0;border-bottom:1px solid #e3eaf4}
+        .folders h2{display:none}
+        .folder-list{flex-direction:row;gap:6px;overflow-x:auto;overflow-y:hidden;padding-bottom:2px;scrollbar-width:none}
+        .folder-list::-webkit-scrollbar{display:none}
+        .folder-list button{width:auto;height:34px;padding:0 12px;border:1px solid #dce5f0;border-radius:17px;background:white;gap:6px;font-size:13px}
+        .folder-list button[aria-pressed=true]{border-color:#b8d2ff}
+        .folder-list button svg{display:none}
+        .folder-list .count{min-width:0;padding:0 2px;background:transparent}
+        .folder-list button[aria-pressed=true] .count{background:transparent}
+      }
       @media(max-width:630px){
         .tools{gap:0;justify-content:space-between;padding-bottom:12px}
         .tools label,.tools label.search{width:100%;margin-left:auto}
@@ -502,10 +575,16 @@
         .v-table .v-btn{padding:0 8px;min-width:0}
       }
     </style>
-    <nav><button>${book}查看作业</button><button>${paper}查看考试</button></nav>
+    <nav title="按住可拖动"><button>${book}查看作业</button><button>${paper}查看考试</button></nav>
     <dialog aria-labelledby="title"><header><strong id="title"></strong><button id="switch"></button><a target="_blank" rel="noopener noreferrer">学习通原页 ↗</a><button id="close" aria-label="关闭">${icon('M6 6l12 12M18 6 6 18')}</button></header>
-      <div class="tools"><button id="pending"></button><button id="all"></button><button id="ignored"></button><label class="subject">${icon('M3 5h18M6 12h12M10 19h4')}<select aria-label="按科目筛选"></select></label><label class="search">${icon('M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6')}<input type="search" aria-label="搜索"></label></div>
-      <section></section><main></main><footer></footer></dialog>`;
+      <div class="body">
+        <aside class="folders" hidden><h2>${folderIcon}文件夹</h2><div class="folder-list" role="group" aria-label="按文件夹筛选"></div></aside>
+        <div class="content">
+          <div class="tools"><button id="pending"></button><button id="all"></button><button id="ignored"></button><label class="subject">${icon('M3 5h18M6 12h12M10 19h4')}<select aria-label="按科目筛选"></select></label><label class="search">${icon('M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6')}<input type="search" aria-label="搜索"></label></div>
+          <section></section><main></main>
+        </div>
+      </div>
+      <footer></footer></dialog>`;
   const $ = css => root.querySelector(css);
   const dialog = $('dialog');
   const input = $('input');
@@ -515,10 +594,53 @@
   style.textContent = GM_getResourceText('vuetifyCSS') + ui.theme.styles.value;
   root.prepend(style);
 
+  function updateFolderList() {
+    const aside = $('.folders');
+    const list = $('.folder-list');
+    if (!folders.length) {
+      aside.hidden = true;
+      list.replaceChildren();
+      folderFilter.value = '';
+      return;
+    }
+    const allowed = ['', ...folders];
+    if (rows.value.some(item => folderOf(item) === UNGROUPED)) allowed.push(UNGROUPED);
+    if (!allowed.includes(folderFilter.value)) folderFilter.value = '';
+    aside.hidden = false;
+    const tabRows = rows.value.filter(item => filter.value === 'ignored'
+      ? item.ignored
+      : !item.ignored && (filter.value !== 'pending' || item.pending));
+    const entries = [
+      { value: '', label: '全部', svg: allIcon },
+      ...folders.map(name => ({ value: name, label: name, svg: folderIcon })),
+      ...(allowed.includes(UNGROUPED) ? [{ value: UNGROUPED, label: UNGROUPED_LABEL, svg: unfiledIcon }] : [])
+    ];
+    list.replaceChildren(...entries.map(entry => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.folder = entry.value;
+      button.setAttribute('aria-pressed', String(folderFilter.value === entry.value));
+      button.innerHTML = entry.svg;
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = entry.label;
+      const count = document.createElement('span');
+      count.className = 'count';
+      count.textContent = tabRows.filter(item => !entry.value || folderOf(item) === entry.value).length;
+      button.append(name, count);
+      button.onclick = () => {
+        folderFilter.value = entry.value;
+        updateFilters();
+        resetScroll();
+      };
+      return button;
+    }));
+  }
   function updateFilters() {
-    const names = [...new Set(rows.value.map(courseOf).filter(Boolean))]
+    updateFolderList();
+    const names = [...new Set(folderRows.value.map(courseOf).filter(Boolean))]
       .sort((a, b) => a.localeCompare(b, 'zh-CN'));
-    if (rows.value.some(item => !courseOf(item))) names.push(UNKNOWN_COURSE);
+    if (folderRows.value.some(item => !courseOf(item))) names.push(UNKNOWN_COURSE);
     if (!names.includes(courseFilter.value)) courseFilter.value = '';
     courseSelect.replaceChildren();
     for (const [value, text] of [['', '全部科目'], ...names.map(name => [name, name])]) {
@@ -566,8 +688,8 @@
     return source === phone ? extractExams(doc) : extractExamsFromTable(doc);
   }
 
-  async function loadCourseNames() {
-    return extractCourseNames(await requestJson(API_COURSES));
+  async function loadCourseData() {
+    return extractCourseData(await requestJson(API_COURSES));
   }
 
   let sequence = 0;
@@ -577,11 +699,13 @@
     app?.unmount();
     app = null;
     $('.tools').hidden = true;
+    $('.folders').hidden = true;
     $('#ignored').hidden = !homework;
     $('header>svg')?.remove();
     $('header').insertAdjacentHTML('afterbegin', homework ? book : paper);
     $('#title').textContent = homework ? '作业列表' : '考试列表';
     search.value = input.value = '';
+    folderFilter.value = '';
     courseFilter.value = '';
     input.placeholder = homework ? '搜索作业或课程' : '搜索考试';
     $('section').textContent = '正在读取…';
@@ -593,7 +717,7 @@
     const sources = homework ? [work] : [phone, API_EXAM_LIST];
     const [results, courseResult] = await Promise.all([
       Promise.allSettled(sources.map(load)),
-      Promise.allSettled([loadCourseNames()]).then(([result]) => result)
+      Promise.allSettled([loadCourseData()]).then(([result]) => result)
     ]);
     if (run !== sequence) return;
     if (results.every(r => r.status === 'rejected')) {
@@ -603,9 +727,15 @@
     $('section').textContent = '';
     const notes = [];
     if (results.some(r => r.status === 'rejected')) notes.push('部分考试来源读取失败，请核对原页。');
-    if (courseResult?.status === 'rejected') notes.push(homework ? '科目名称读取失败，暂用列表简称筛选。' : '科目名称读取失败，暂不能按科目筛选。');
+    if (courseResult?.status === 'rejected') notes.push(homework ? '课程列表读取失败，暂用列表课程简称筛选。' : '课程列表读取失败，暂不能按文件夹和科目筛选。');
     $('footer').textContent = notes.join(' ');
-    courseNames = courseResult.status === 'fulfilled' ? courseResult.value : new Map();
+    const courseData = courseResult.status === 'fulfilled'
+      ? courseResult.value
+      : { names: new Map(), folders: [], courseFolders: new Map(), classFolders: new Map() };
+    courseNames = courseData.names;
+    folders = courseData.folders;
+    courseFolders = courseData.courseFolders;
+    classFolders = courseData.classFolders;
     if (homework) {
       const uid = document.cookie.match(/(?:^|;\s*)_uid=(\d+)/)?.[1] || 'local';
       rows.value = results[0].value.map(item => {
@@ -645,5 +775,68 @@
   $('#close').onclick = () => dialog.close();
   $('nav button').onclick = () => openList(true);
   $('nav button:last-child').onclick = () => openList(false);
+
+  const nav = $('nav');
+  const NAV_POSITION_KEY = 'ui:nav-position';
+  function moveNav(left, top) {
+    const rect = nav.getBoundingClientRect();
+    const width = rect.width || 120;
+    const height = rect.height || 88;
+    const x = Math.min(Math.max(4, left), Math.max(4, window.innerWidth - width - 4));
+    const y = Math.min(Math.max(4, top), Math.max(4, window.innerHeight - height - 4));
+    nav.style.left = Math.round(x) + 'px';
+    nav.style.top = Math.round(y) + 'px';
+    nav.style.right = 'auto';
+    nav.style.bottom = 'auto';
+  }
+  let navDrag = null;
+  let suppressNavClick = false;
+  nav.addEventListener('pointerdown', event => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const rect = nav.getBoundingClientRect();
+    navDrag = {
+      id: event.pointerId, startX: event.clientX, startY: event.clientY,
+      left: rect.left, top: rect.top, moved: false
+    };
+  });
+  window.addEventListener('pointermove', event => {
+    if (!navDrag || event.pointerId !== navDrag.id) return;
+    const dx = event.clientX - navDrag.startX;
+    const dy = event.clientY - navDrag.startY;
+    if (!navDrag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!navDrag.moved) {
+      navDrag.moved = true;
+      nav.classList.add('dragging');
+      try { nav.setPointerCapture(event.pointerId); } catch (error) { }
+    }
+    event.preventDefault();
+    moveNav(navDrag.left + dx, navDrag.top + dy);
+  }, { passive: false });
+  function endNavDrag(event) {
+    if (!navDrag || event.pointerId !== navDrag.id) return;
+    const moved = navDrag.moved;
+    navDrag = null;
+    nav.classList.remove('dragging');
+    if (!moved) return;
+    const rect = nav.getBoundingClientRect();
+    GM_setValue(NAV_POSITION_KEY, { left: Math.round(rect.left), top: Math.round(rect.top) });
+    suppressNavClick = true;
+    setTimeout(() => { suppressNavClick = false; }, 80);
+  }
+  window.addEventListener('pointerup', endNavDrag);
+  window.addEventListener('pointercancel', endNavDrag);
+  nav.addEventListener('click', event => {
+    if (!suppressNavClick) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+  window.addEventListener('resize', () => {
+    if (!nav.style.left) return;
+    moveNav(parseFloat(nav.style.left), parseFloat(nav.style.top));
+  });
+  const savedNav = GM_getValue(NAV_POSITION_KEY, null);
+  if (savedNav && Number.isFinite(savedNav.left) && Number.isFinite(savedNav.top)) {
+    moveNav(savedNav.left, savedNav.top);
+  }
 })();
 
