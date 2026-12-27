@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.0
+// @version      1.4.1
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -292,6 +292,12 @@
   const folderRows = vue.computed(() => folderFilter.value
     ? rows.value.filter(item => folderOf(item) === folderFilter.value)
     : rows.value);
+  function tabMatched(item, tab) {
+    if (tab === 'ignored') return item.ignored;
+    if (item.ignored) return false;
+    return tab === 'pending' ? item.pending : true;
+  }
+  const tabRows = vue.computed(() => folderRows.value.filter(item => tabMatched(item, filter.value)));
   const scopedRows = vue.computed(() => courseFilter.value
     ? folderRows.value.filter(item => (courseOf(item) || UNKNOWN_COURSE) === courseFilter.value)
     : folderRows.value);
@@ -607,9 +613,7 @@
     if (rows.value.some(item => folderOf(item) === UNGROUPED)) allowed.push(UNGROUPED);
     if (!allowed.includes(folderFilter.value)) folderFilter.value = '';
     aside.hidden = false;
-    const tabRows = rows.value.filter(item => filter.value === 'ignored'
-      ? item.ignored
-      : !item.ignored && (filter.value !== 'pending' || item.pending));
+    const tabScopedRows = rows.value.filter(item => tabMatched(item, filter.value));
     const entries = [
       { value: '', label: '全部', svg: allIcon },
       ...folders.map(name => ({ value: name, label: name, svg: folderIcon })),
@@ -626,7 +630,7 @@
       name.textContent = entry.label;
       const count = document.createElement('span');
       count.className = 'count';
-      count.textContent = tabRows.filter(item => !entry.value || folderOf(item) === entry.value).length;
+      count.textContent = tabScopedRows.filter(item => !entry.value || folderOf(item) === entry.value).length;
       button.append(name, count);
       button.onclick = () => {
         folderFilter.value = entry.value;
@@ -638,9 +642,9 @@
   }
   function updateFilters() {
     updateFolderList();
-    const names = [...new Set(folderRows.value.map(courseOf).filter(Boolean))]
+    const names = [...new Set(tabRows.value.map(courseOf).filter(Boolean))]
       .sort((a, b) => a.localeCompare(b, 'zh-CN'));
-    if (folderRows.value.some(item => !courseOf(item))) names.push(UNKNOWN_COURSE);
+    if (tabRows.value.some(item => !courseOf(item))) names.push(UNKNOWN_COURSE);
     if (!names.includes(courseFilter.value)) courseFilter.value = '';
     courseSelect.replaceChildren();
     for (const [value, text] of [['', '全部科目'], ...names.map(name => [name, name])]) {
