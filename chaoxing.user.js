@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.5
+// @version      1.4.6
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -72,22 +72,51 @@
     });
   }
 
+  function fetchHtmlFallback(url, referer = '') {
+    return fetch(url, {
+      credentials: 'include',
+      headers: referer ? { Referer: referer } : undefined
+    }).then(async res => ({
+      ok: res.ok,
+      finalUrl: res.url || url,
+      text: await res.text()
+    })).catch(() => ({ ok: false, finalUrl: url, text: '', error: 'fetch失败' }));
+  }
+
   function requestHtml(url, referer = '') {
     return new Promise((resolve) => {
-      GM_xmlhttpRequest({
-        method: 'GET', url, timeout: 8000,
-        headers: referer ? { Referer: referer } : undefined,
-        onload(res) {
-          resolve({
-            ok: res.status >= 200 && res.status < 300,
-            finalUrl: res.finalUrl || url,
-            text: res.responseText || ''
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (!result.ok || !result.text) {
+          // GM 请求被拦截/失败时再用页面同源凭据请求兜底
+          fetchHtmlFallback(url, referer).then(fallback => {
+            resolve(fallback && fallback.text ? fallback : result);
           });
-        },
-        onerror: () => resolve({ ok: false, finalUrl: url, text: '' }),
-        ontimeout: () => resolve({ ok: false, finalUrl: url, text: '' }),
-        onabort: () => resolve({ ok: false, finalUrl: url, text: '' })
-      });
+          return;
+        }
+        resolve(result);
+      };
+      try {
+        GM_xmlhttpRequest({
+          method: 'GET', url, timeout: 12000,
+          headers: referer ? { Referer: referer } : undefined,
+          onload(res) {
+            finish({
+              ok: res.status >= 200 && res.status < 300,
+              finalUrl: res.finalUrl || url,
+              text: res.responseText || '',
+              status: res.status
+            });
+          },
+          onerror: () => finish({ ok: false, finalUrl: url, text: '', error: 'GM请求失败' }),
+          ontimeout: () => finish({ ok: false, finalUrl: url, text: '', error: 'GM请求超时' }),
+          onabort: () => finish({ ok: false, finalUrl: url, text: '', error: 'GM请求中止' })
+        });
+      } catch (error) {
+        finish({ ok: false, finalUrl: url, text: '', error: 'GM不可用' });
+      }
     });
   }
 
@@ -521,12 +550,14 @@
       let { stuenc = '', workEnc = '', directFrameSrc = '', finalStuUrl = '' } = cached;
       const middleUrl = `https://mooc1.chaoxing.com/visit/stucoursemiddle?ismooc2=1&courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}&pageHeader=8`;
       const stuFallbackUrl = `https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s`;
+      let middleRes = null;
+      let middleHtml = '';
 
       if (!workEnc && !directFrameSrc) {
-        const middleRes = await requestHtml(middleUrl);
-        directLog('课程中间页', { ok: middleRes.ok, finalUrl: middleRes.finalUrl, length: middleRes.text?.length || 0 });
+        middleRes = await requestHtml(middleUrl);
+        directLog('课程中间页', { ok: middleRes.ok, status: middleRes.status, error: middleRes.error || '', finalUrl: middleRes.finalUrl, length: middleRes.text?.length || 0 });
         finalStuUrl = middleRes.finalUrl || stuFallbackUrl;
-        const middleHtml = middleRes.text || '';
+        middleHtml = middleRes.text || '';
         const frameMatch = middleHtml.match(/<iframe[^>]+src=["']([^"']*\/work\/[^"']+)["']/i);
         if (frameMatch?.[1]) {
           directFrameSrc = normalizeChaoxingUrl(frameMatch[1], 'https://mooc1.chaoxing.com');
@@ -537,14 +568,21 @@
         workEnc = extractWorkEncFromHtml(middleHtml);
 
         if (!workEnc && !directFrameSrc) {
-          const stuRes = await requestHtml(finalStuUrl.startsWith('http') ? finalStuUrl : stuFallbackUrl, middleUrl);
-          const stuHtml = stuRes.text || '';
-          if (!stuenc && stuRes.finalUrl) {
-            try { stuenc = new URL(stuRes.finalUrl).searchParams.get('enc') || ''; } catch (error) { }
+          const candidates = [];
+          if (finalStuUrl && finalStuUrl !== middleUrl) candidates.push(finalStuUrl);
+          candidates.push(stuFallbackUrl);
+          candidates.push(`https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s&pageHeader=8&v=0&hideHead=0`);
+          for (const candidateUrl of [...new Set(candidates)]) {
+            const stuRes = await requestHtml(candidateUrl.startsWith('http') ? candidateUrl : stuFallbackUrl, middleUrl);
+            const stuHtml = stuRes.text || '';
+            if (!stuenc && stuRes.finalUrl) {
+              try { stuenc = new URL(stuRes.finalUrl).searchParams.get('enc') || ''; } catch (error) { }
+            }
+            if (!stuenc) stuenc = extractStudentEncFromHtml(stuHtml);
+            workEnc = extractWorkEncFromHtml(stuHtml);
+            directLog('课程页兜底', { url: candidateUrl, ok: stuRes.ok, status: stuRes.status, finalUrl: stuRes.finalUrl, length: stuHtml.length, hasWorkEnc: !!workEnc, hasStuEnc: !!stuenc, error: stuRes.error || '' });
+            if (workEnc) break;
           }
-          if (!stuenc) stuenc = extractStudentEncFromHtml(stuHtml);
-          workEnc = extractWorkEncFromHtml(stuHtml);
-          directLog('课程页兜底', { ok: stuRes.ok, finalUrl: stuRes.finalUrl, hasWorkEnc: !!workEnc, hasStuEnc: !!stuenc });
         }
         if (workEnc || directFrameSrc) {
           homeworkEncCache.set(cacheKey, { stuenc, workEnc, directFrameSrc, finalStuUrl });
@@ -552,8 +590,8 @@
       }
 
       if (!directFrameSrc && !workEnc) {
-        lastDirectFailureReason = '课程页缺少 workEnc 或 enc（可能登录失效或被重定向）';
-        directLog('缺少课程令牌', { finalStuUrl, middleUrl });
+        lastDirectFailureReason = `课程页缺少 workEnc 或 enc（可能登录失效或被重定向，中间页ok=${middleRes?.ok}，长度${middleHtml?.length || 0}，地址${finalStuUrl || '空'}）`;
+        directLog('缺少课程令牌', { finalStuUrl, middleUrl, middleOk: middleRes?.ok, middleStatus: middleRes?.status, middleLength: middleHtml?.length || 0, middleError: middleRes?.error || '' });
         return fallbackUrl;
       }
       const workListUrl = directFrameSrc
@@ -747,14 +785,14 @@
         try {
           const directUrl = await Promise.race([
             resolveDirectHomeworkUrl(item, fallbackUrl),
-            new Promise(resolve => setTimeout(() => { timedOut = true; resolve(fallbackUrl); }, 9000))
+            new Promise(resolve => setTimeout(() => { timedOut = true; resolve(fallbackUrl); }, 15000))
           ]);
           const finalUrl = directUrl && directUrl !== '#' ? directUrl : fallbackUrl;
           if (finalUrl !== fallbackUrl) {
             rememberDetailUrl(item, finalUrl);
           } else {
             const footer = $('footer');
-            if (footer) footer.textContent = `直达链接解析失败：${lastDirectFailureReason || (timedOut ? '请求超时' : '未知原因')}，已打开课程作业列表。`;
+            if (footer) footer.textContent = `直达链接解析失败(v1.4.6)：${lastDirectFailureReason || (timedOut ? '请求超时' : '未知原因')}，已打开课程作业列表。`;
           }
           if (popupWin && !popupWin.closed) {
             popupWin.location.href = finalUrl;
