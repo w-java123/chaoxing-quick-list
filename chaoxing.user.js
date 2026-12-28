@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.4
+// @version      1.4.5
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -113,6 +113,7 @@
     if (!html) return '';
     return extractHiddenValueFromHtml(html, 'workEnc')
       || html.match(/workEnc["']?\s*[:=]\s*["']([a-zA-Z0-9]+)["']/i)?.[1]
+      || html.match(/[?&]enc=([a-zA-Z0-9]{16,})/i)?.[1]
       || '';
   }
 
@@ -368,46 +369,11 @@
     }
   }
 
-  function normalizeWorkTitle(value) {
-    return String(value || '')
-      .replace(/\s+/g, '')
-      .toLowerCase()
-      .replace(/（/g, '(').replace(/）/g, ')')
-      .replace(/【/g, '[').replace(/】/g, ']')
-      .replace(/：/g, ':').replace(/，/g, ',')
-      .replace(/。/g, '.').replace(/．/g, '.')
-      .replace(/[－—–]/g, '-');
-  }
-
-  function workTitleOfLi(li) {
-    for (const selector of ['p.overHidden2', '.overHidden2', '.tit', 'p', 'a', 'h3', 'h4']) {
-      const node = li.querySelector?.(selector);
-      const text = (node?.textContent || '').trim();
-      if (text && text !== '作业') return text;
-    }
-    const aria = li.getAttribute?.('aria-label') || '';
-    if (aria) {
-      let ariaTitle = '';
-      if (/^作业名称/.test(aria)) {
-        const statusIdx = aria.lastIndexOf('作业状态');
-        ariaTitle = aria.slice('作业名称'.length, statusIdx > 0 ? statusIdx : undefined);
-      } else if (/[;；\n]/.test(aria)) {
-        ariaTitle = aria.split(/[;；\n]/)[0];
-      } else if (!/^(未交|未提交|待提交|待批阅|已完成|已提交|待完成|已过期)$/.test(aria.trim())) {
-        ariaTitle = aria;
-      }
-      ariaTitle = ariaTitle.replace(/^[:：]\s*/, '').trim();
-      if (ariaTitle && ariaTitle !== '作业') return ariaTitle;
-    }
-    const clean = (li.textContent || '').trim();
-    return clean && clean !== '作业' ? clean : '';
-  }
-
   function pickDirectUrlFromWorkList(doc, item, workId) {
-    const targetTitle = normalizeWorkTitle(item?.title);
-    const items = doc.querySelectorAll('div.bottomList > ul > li, li[data], .work-list li, ul.bottomList li, li');
-    const candidates = [];
-    const seen = new Set();
+    const targetTitle = String(item?.title || '').replace(/\s+/g, '').trim();
+    const items = doc.querySelectorAll('li, .bottomList ul li, .work-list li');
+    const exactTitleMatches = [];
+    const substringTitleMatches = [];
     for (const li of items) {
       let candidateUrl = li.getAttribute('data')
         || li.querySelector('[data]')?.getAttribute('data')
@@ -419,45 +385,19 @@
       }
       if (!candidateUrl || (!/work/i.test(candidateUrl) && !/doHomeWork/i.test(candidateUrl))) continue;
       const normalized = normalizeChaoxingUrl(candidateUrl, 'https://mooc1.chaoxing.com');
-      if (seen.has(normalized)) continue;
-      seen.add(normalized);
-      const titleKey = normalizeWorkTitle(workTitleOfLi(li));
-      const cleanText = normalizeWorkTitle(li.textContent);
-      const statusText = `${li.getAttribute('aria-label') || ''} ${li.textContent || ''}`;
-      const isWorkLink = /dowork|doHomeWorkNew|work\/view|work\/task/i.test(normalized);
-      const idMatch = !!(workId && /^\d+$/.test(workId) && hasExactWorkIdParam(normalized, workId));
-      candidates.push({
-        url: normalized,
-        titleKey,
-        cleanText,
-        statusText,
-        isWorkLink,
-        idMatch,
-        titleExact: !!targetTitle && titleKey === targetTitle,
-        titleLoose: !!targetTitle && !!targetTitle && cleanText.includes(targetTitle)
-      });
+      if (workId && /^\d+$/.test(workId) && hasExactWorkIdParam(normalized, workId)) return normalized;
+      if (targetTitle) {
+        const titleNodeText = (li.querySelector?.('.overHidden2, .tit, p, a, h3, h4')?.textContent || '').replace(/\s+/g, '').trim();
+        const cleanText = (li.textContent || '').replace(/\s+/g, '').trim();
+        if (titleNodeText && titleNodeText === targetTitle) {
+          exactTitleMatches.push(normalized);
+        } else if (cleanText.includes(targetTitle)) {
+          substringTitleMatches.push(normalized);
+        }
+      }
     }
-    const filterStatus = matches => {
-      if (matches.length <= 1 || typeof item?.uncommitted !== 'boolean') return matches;
-      const pendingRe = /未交|未提交|未完成|待完成|待提交/;
-      const doneRe = /已交|已提交|已完成|待批阅/;
-      const filtered = matches.filter(match => item.uncommitted ? pendingRe.test(match.statusText) : doneRe.test(match.statusText));
-      return filtered.length > 0 ? filtered : matches;
-    };
-    const preferWorkLink = matches => matches.filter(match => match.isWorkLink);
-    const exactTitle = filterStatus(preferWorkLink(candidates.filter(match => match.titleExact)));
-    if (exactTitle.length === 1) return exactTitle[0].url;
-    if (exactTitle.length > 1) {
-      const withId = exactTitle.filter(match => match.idMatch);
-      if (withId.length === 1) return withId[0].url;
-      return '';
-    }
-    const idMatches = preferWorkLink(candidates.filter(match => match.idMatch));
-    const safeIdMatches = idMatches.filter(match => !match.titleKey || !targetTitle || match.titleKey === targetTitle);
-    const usableIdMatches = safeIdMatches.length > 0 ? safeIdMatches : idMatches.filter(match => !match.titleKey);
-    if (usableIdMatches.length === 1) return usableIdMatches[0].url;
-    const looseMatches = preferWorkLink(candidates.filter(match => match.titleLoose && !match.idMatch));
-    if (looseMatches.length === 1) return looseMatches[0].url;
+    if (exactTitleMatches.length === 1) return exactTitleMatches[0];
+    if (exactTitleMatches.length === 0 && substringTitleMatches.length === 1) return substringTitleMatches[0];
     return '';
   }
 
@@ -572,113 +512,96 @@
     const classId = String(item?.clazzId || item?.classId || '').trim();
     if (!courseId || !classId) {
       lastDirectFailureReason = '缺少课程或班级参数';
-      return fallbackUrl;
+      return item?.raw ? normalizeChaoxingUrl(item.raw, 'https://mooc1-api.chaoxing.com') : fallbackUrl;
     }
-    const taskKey = [courseId, classId, item?.workId || '', item?.title || ''].join('|');
-    if (directHomeworkCache.has(taskKey)) return directHomeworkCache.get(taskKey);
-    const workId = String(item?.workId || '').trim();
-    const courseKey = courseId + '_' + classId;
-    const cpi = String(item?.cpi || cpiByClass.get(courseId + ':' + classId) || cpiByClass.get(courseId) || '').trim();
-    const middleUrl = `https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ismooc2=1&v=2`;
-    const stuFallbackUrl = `https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s`;
-    let lastReason = '';
+    const cacheKey = courseId + '_' + classId;
     try {
-      const cachedList = homeworkListCache.get(courseKey);
-      if (cachedList?.text) {
-        const cachedDirect = pickDirectUrlFromWorkList(new DOMParser().parseFromString(cachedList.text, 'text/html'), item, workId);
-        if (cachedDirect) {
-          directHomeworkCache.set(taskKey, cachedDirect);
-          directLog('命中缓存作业直链', { workId, directUrl: cachedDirect });
-          return cachedDirect;
+      const cpi = String(item?.cpi || cpiByClass.get(courseId + ':' + classId) || cpiByClass.get(courseId) || '').trim();
+      let cached = homeworkEncCache.get(cacheKey) || {};
+      let { stuenc = '', workEnc = '', directFrameSrc = '', finalStuUrl = '' } = cached;
+      const middleUrl = `https://mooc1.chaoxing.com/visit/stucoursemiddle?ismooc2=1&courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}&pageHeader=8`;
+      const stuFallbackUrl = `https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=${encodeURIComponent(courseId)}&clazzid=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s`;
+
+      if (!workEnc && !directFrameSrc) {
+        const middleRes = await requestHtml(middleUrl);
+        directLog('课程中间页', { ok: middleRes.ok, finalUrl: middleRes.finalUrl, length: middleRes.text?.length || 0 });
+        finalStuUrl = middleRes.finalUrl || stuFallbackUrl;
+        const middleHtml = middleRes.text || '';
+        const frameMatch = middleHtml.match(/<iframe[^>]+src=["']([^"']*\/work\/[^"']+)["']/i);
+        if (frameMatch?.[1]) {
+          directFrameSrc = normalizeChaoxingUrl(frameMatch[1], 'https://mooc1.chaoxing.com');
         }
-        homeworkListCache.delete(courseKey);
-      }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let access = attempt === 0 ? homeworkEncCache.get(courseKey) : null;
-        if (!access || (!access.workEnc && !access.directFrameSrc)) {
-          if (attempt > 0) homeworkEncCache.delete(courseKey);
-          access = await fetchCourseAccess(courseId, classId, cpi, middleUrl, stuFallbackUrl);
-          if (access.workEnc || access.directFrameSrc) homeworkEncCache.set(courseKey, access);
-        }
-        if (!access.workEnc && !access.directFrameSrc) {
-          lastReason = '课程页缺少 workEnc 或 enc（可能登录失效或被重定向）';
-          continue;
-        }
-        const referer = access.finalStuUrl || middleUrl;
-        const candidates = [];
-        if (access.directFrameSrc) candidates.push(access.directFrameSrc);
-        candidates.push(buildWorkListUrl(courseId, classId, cpi, access, 'mooc1.chaoxing.com', false));
-        candidates.push(buildWorkListUrl(courseId, classId, cpi, access, 'mooc2-ans.chaoxing.com', false));
-        if (access.openc) candidates.push(buildWorkListUrl(courseId, classId, cpi, access, 'mooc1.chaoxing.com', true));
-        let workRes = null;
-        let attemptReason = '';
-        for (const candidate of [...new Set(candidates)]) {
-          const res = await requestHtml(candidate, referer);
-          const errorText = workListErrorText(res.text);
-          directLog('作业列表请求', {
-            ok: res.ok,
-            length: res.text?.length || 0,
-            errorText,
-            finalUrl: res.finalUrl,
-            url: candidate
-          });
-          if (!res.ok) {
-            attemptReason = '作业列表请求失败（网络或 HTTP 错误）';
-            continue;
-          }
-          if (errorText) {
-            attemptReason = '作业列表' + errorText;
-            continue;
-          }
-          if (!/work\/task|work\/view|dowork|doHomeWork|bottomList|goTask/i.test(res.text)) {
-            attemptReason = '作业列表页面没有作业数据';
-            continue;
-          }
-          workRes = res;
-          break;
-        }
-        if (!workRes) {
-          lastReason = attemptReason || '作业列表请求失败';
-          homeworkEncCache.delete(courseKey);
-          homeworkListCache.delete(courseKey);
-          continue;
-        }
-        const finalUrl = workRes.finalUrl || '';
-        if (/dowork|doHomeWorkNew|\/work\/view|\/work\/task/i.test(finalUrl)) {
-          directHomeworkCache.set(taskKey, finalUrl);
-          directLog('列表直接跳转作业', finalUrl);
-          return finalUrl;
-        }
-        const doc = new DOMParser().parseFromString(workRes.text, 'text/html');
-        const directUrl = pickDirectUrlFromWorkList(doc, item, workId);
-        if (directUrl) {
-          homeworkListCache.set(courseKey, { text: workRes.text, finalUrl });
-          directHomeworkCache.set(taskKey, directUrl);
-          directLog('匹配到作业直链', { workId, title: item?.title, directUrl });
-          return directUrl;
-        }
-        let count = 0;
         try {
-          count = [...doc.querySelectorAll('li[data], div.bottomList li')]
-            .filter(li => /work\/(task|view)|dowork|doHomeWork/i.test(li.getAttribute('data') || li.innerHTML || '')).length;
+          stuenc = new URL(finalStuUrl).searchParams.get('enc') || '';
         } catch (error) { }
-        lastReason = `作业列表已加载但未匹配到目标作业（列表 ${count} 条，workId=${workId || '空'}，标题=${item?.title || '空'}）`;
-        directLog('作业列表匹配失败', {
-          reason: lastReason,
-          samples: [...doc.querySelectorAll('li[data]')].slice(0, 5).map(li => ({
-            data: li.getAttribute('data'),
-            label: li.getAttribute('aria-label')
-          }))
-        });
-        homeworkEncCache.delete(courseKey);
-        homeworkListCache.delete(courseKey);
+        workEnc = extractWorkEncFromHtml(middleHtml);
+
+        if (!workEnc && !directFrameSrc) {
+          const stuRes = await requestHtml(finalStuUrl.startsWith('http') ? finalStuUrl : stuFallbackUrl, middleUrl);
+          const stuHtml = stuRes.text || '';
+          if (!stuenc && stuRes.finalUrl) {
+            try { stuenc = new URL(stuRes.finalUrl).searchParams.get('enc') || ''; } catch (error) { }
+          }
+          if (!stuenc) stuenc = extractStudentEncFromHtml(stuHtml);
+          workEnc = extractWorkEncFromHtml(stuHtml);
+          directLog('课程页兜底', { ok: stuRes.ok, finalUrl: stuRes.finalUrl, hasWorkEnc: !!workEnc, hasStuEnc: !!stuenc });
+        }
+        if (workEnc || directFrameSrc) {
+          homeworkEncCache.set(cacheKey, { stuenc, workEnc, directFrameSrc, finalStuUrl });
+        }
       }
+
+      if (!directFrameSrc && !workEnc) {
+        lastDirectFailureReason = '课程页缺少 workEnc 或 enc（可能登录失效或被重定向）';
+        directLog('缺少课程令牌', { finalStuUrl, middleUrl });
+        return fallbackUrl;
+      }
+      const workListUrl = directFrameSrc
+        || `https://mooc1.chaoxing.com/mooc2/work/list?courseId=${encodeURIComponent(courseId)}&classId=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s${stuenc ? `&stuenc=${encodeURIComponent(stuenc)}` : ''}&enc=${encodeURIComponent(workEnc)}`;
+      let workRes = await requestHtml(workListUrl, finalStuUrl || middleUrl);
+      if (!workRes.ok || !workRes.text) {
+        const altUrl = `https://mooc2-ans.chaoxing.com/mooc2/work/list?courseId=${encodeURIComponent(courseId)}&classId=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s${stuenc ? `&stuenc=${encodeURIComponent(stuenc)}` : ''}&enc=${encodeURIComponent(workEnc)}`;
+        workRes = await requestHtml(altUrl, finalStuUrl || middleUrl);
+      }
+      directLog('作业列表请求', {
+        ok: workRes.ok,
+        length: workRes.text?.length || 0,
+        finalUrl: workRes.finalUrl,
+        workId: String(item?.workId || ''),
+        title: item?.title || ''
+      });
+      if (!workRes.ok || !workRes.text) {
+        lastDirectFailureReason = '作业列表请求失败（网络或 HTTP 错误）';
+        return fallbackUrl;
+      }
+      if (workRes.finalUrl && (/dowork/i.test(workRes.finalUrl) || /\/work\/view/i.test(workRes.finalUrl))) {
+        return workRes.finalUrl;
+      }
+
+      const doc = new DOMParser().parseFromString(workRes.text, 'text/html');
+      const workId = String(item?.workId || '').trim();
+      const directUrl = pickDirectUrlFromWorkList(doc, item, workId);
+      if (directUrl) {
+        directLog('匹配到作业直链', { workId, title: item?.title, directUrl });
+        return directUrl;
+      }
+      let count = 0;
+      try {
+        count = [...doc.querySelectorAll('li[data], div.bottomList li')]
+          .filter(li => /work\/(task|view)|dowork|doHomeWork/i.test(li.getAttribute('data') || li.innerHTML || '')).length;
+      } catch (error) { }
+      lastDirectFailureReason = `作业列表未匹配到目标作业（列表 ${count} 条，workId=${workId || '空'}，标题=${item?.title || '空'}）`;
+      directLog('作业列表匹配失败', {
+        reason: lastDirectFailureReason,
+        samples: [...doc.querySelectorAll('li[data]')].slice(0, 5).map(li => ({
+          data: li.getAttribute('data'),
+          label: li.getAttribute('aria-label')
+        }))
+      });
     } catch (error) {
-      lastReason = '解析异常：' + (error?.message || String(error));
+      lastDirectFailureReason = '解析异常：' + (error?.message || String(error));
       directLog('解析异常', error?.stack || String(error));
     }
-    lastDirectFailureReason = lastReason || '未知原因';
-    directLog('回退课程作业列表', { reason: lastDirectFailureReason, fallbackUrl });
     return fallbackUrl;
   }
   const rows = vue.shallowRef([]);
@@ -786,8 +709,7 @@
         { key: "ignore", title: "", sortable: false }
       ];
       const resolvingKey = vue.ref('');
-      const getCourseLinkHref = (item) => {
-        if (item.detailUrl) return item.detailUrl;
+      const getCourseFallbackHref = (item) => {
         const courseId = item.courseId;
         const clazzId = item.clazzId;
         const requestUrl = new URL(API_VISIT_COURSE);
@@ -796,17 +718,24 @@
         requestUrl.searchParams.append("pageHeader", "8");
         return requestUrl.href;
       };
+      const getCourseLinkHref = (item) => item.detailUrl || getCourseFallbackHref(item);
       const taskKeyOf = item => item.key || [item.courseId, item.clazzId, item.workId, item.title].join('|');
       const rememberDetailUrl = (item, url) => {
-        rows.value = rows.value.map(row => ((item.key && row.key === item.key) || (!item.key && row === item))
-          ? { ...row, detailUrl: url }
-          : row);
+        rows.value = rows.value.map(row => {
+          const sameRow = row === item || (
+            row.title === item.title
+            && row.courseId === item.courseId
+            && row.clazzId === item.clazzId
+            && row.workId === item.workId
+          );
+          return sameRow ? { ...row, detailUrl: url } : row;
+        });
       };
       const openHomework = async (event, item) => {
-        if (item.detailUrl || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
         if (resolvingKey.value) return;
-        const fallbackUrl = getCourseLinkHref(item);
+        const fallbackUrl = getCourseFallbackHref(item);
         const taskKey = taskKeyOf(item);
         lastDirectFailureReason = '';
         const popupWin = window.open('about:blank', '_blank');
@@ -818,7 +747,7 @@
         try {
           const directUrl = await Promise.race([
             resolveDirectHomeworkUrl(item, fallbackUrl),
-            new Promise(resolve => setTimeout(() => { timedOut = true; resolve(fallbackUrl); }, 15000))
+            new Promise(resolve => setTimeout(() => { timedOut = true; resolve(fallbackUrl); }, 9000))
           ]);
           const finalUrl = directUrl && directUrl !== '#' ? directUrl : fallbackUrl;
           if (finalUrl !== fallbackUrl) {
@@ -828,8 +757,7 @@
             if (footer) footer.textContent = `直达链接解析失败：${lastDirectFailureReason || (timedOut ? '请求超时' : '未知原因')}，已打开课程作业列表。`;
           }
           if (popupWin && !popupWin.closed) {
-            try { popupWin.opener = null; } catch (error) { }
-            popupWin.location.replace(finalUrl);
+            popupWin.location.href = finalUrl;
           } else if (!popupWin) {
             const opened = window.open(finalUrl, '_blank');
             if (!opened) $('footer').textContent = '弹出窗口被浏览器拦截，请允许学习通站点的弹出式窗口。';
@@ -1193,8 +1121,10 @@
     if (homework) {
       const uid = document.cookie.match(/(?:^|;\s*)_uid=(\d+)/)?.[1] || 'local';
       rows.value = results[0].value.map(item => {
-        const key = item.workId && 'ignored:' + uid + ':' + JSON.stringify([item.courseId || null, item.clazzId || null, item.workId]);
-        return {...item, key, ignored: !!key && GM_getValue(key, false)};
+        const legacyKey = item.workId && 'ignored:' + uid + ':' + JSON.stringify([item.courseId || null, item.clazzId || null, item.workId]);
+        const key = item.workId && 'ignored:' + uid + ':' + JSON.stringify([item.courseId || null, item.clazzId || null, item.workId, String(item.title || '').trim()]);
+        const stored = key ? GM_getValue(key, legacyKey && legacyKey !== key ? GM_getValue(legacyKey, false) : false) : false;
+        return {...item, key, ignored: !!key && stored};
       });
     } else {
       const freshExams = [];
