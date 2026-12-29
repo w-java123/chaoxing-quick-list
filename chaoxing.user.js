@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.7
+// @version      1.4.8
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -224,7 +224,7 @@
       if (raw) {
         const rawUrl = new URL(raw, work);
         const searchParams = rawUrl.searchParams;
-        workId = searchParams.get("taskrefId") || searchParams.get("workId") || "";
+        workId = searchParams.get("workId") || searchParams.get("taskrefId") || "";
         courseId = searchParams.get("courseId") || "";
         clazzId = searchParams.get("clazzId") || searchParams.get("classId") || "";
       }
@@ -383,65 +383,68 @@
   let cpiByClass = new Map();
   let folders = [];
 
-  function hasExactWorkIdParam(normalizedUrl, workId) {
-    if (!normalizedUrl || !workId) return false;
-    try {
-      const parsed = new URL(normalizedUrl);
-      for (const param of ['workId', 'workid', 'work_id', 'taskrefId', 'workRelationId']) {
-        if (parsed.searchParams.get(param) === workId) return true;
-      }
-      const escaped = workId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const nestedRe = new RegExp('(?:workId|workid|work_id|taskrefId|workRelationId)(?:=|%3D)' + escaped + '(?:&|%26|$)', 'i');
-      return nestedRe.test(normalizedUrl);
-    } catch (error) {
-      return false;
-    }
-  }
-
-  function homeworkDetailUrl(rawUrl, baseUrl, item, entryUrl = '') {
+  function matchingHomeworkUrl(rawUrl, baseUrl, item, detailOnly = false) {
     if (!rawUrl) return '';
     let url;
     try { url = new URL(rawUrl, baseUrl); } catch (error) { return ''; }
-    if (url.protocol !== 'https:' || !['mooc1.chaoxing.com', 'mooc1-api.chaoxing.com', 'mooc2-ans.chaoxing.com'].includes(url.hostname)
-      || !/^\/(?:(?:mooc-ans|mooc2-ans)\/)?mooc2\/work\/(?:dowork|view)\/?$/i.test(url.pathname)) return '';
+    if (url.protocol !== 'https:' || !['mooc1.chaoxing.com', 'mooc1-api.chaoxing.com', 'mooc2-ans.chaoxing.com'].includes(url.hostname)) return '';
+    const route = url.pathname.match(/^\/(?:(?:mooc-ans|mooc2-ans)\/)?mooc2\/work\/(dowork|view|task)\/?$/i)?.[1]?.toLowerCase();
+    const nativeNotice = url.pathname === '/mooc-ans/android/mtaskmsgspecial';
+    if (detailOnly ? !route || route === 'task' : !route && !nativeNotice) return '';
 
-    const entryParams = new URL(entryUrl || baseUrl).searchParams;
-    const workId = entryParams.get('workId') || item.workId;
-    const answerId = entryParams.get('answerId');
     const params = url.searchParams;
-    if (!workId || params.get('workId') !== String(workId)
-      || (item.courseId && params.get('courseId') !== String(item.courseId))
-      || (item.clazzId && params.get('classId') !== String(item.clazzId))
-      || (answerId && answerId !== '0' && params.get('answerId') !== answerId)) return '';
+    const workId = params.get('workId') || params.get('workid') || params.get('work_id')
+      || (nativeNotice ? params.get('taskrefId') : params.get('workRelationId'));
+    const courseId = params.get('courseId') || params.get('courseid');
+    const classId = params.get('classId') || params.get('clazzId') || params.get('clazzid');
+    if (!item.workId || workId !== String(item.workId)
+      || (item.courseId && (detailOnly || courseId) && courseId !== String(item.courseId))
+      || (item.clazzId && (detailOnly || classId) && classId !== String(item.clazzId))) return '';
     return url.href;
   }
 
-  async function followHomeworkEntry(entryUrl, item) {
-    const detailUrl = homeworkDetailUrl(entryUrl, entryUrl, item);
-    if (detailUrl) return detailUrl;
+  const normalizeHomeworkTitle = title => String(title || '').normalize('NFKC').replace(/\s+/g, '');
 
+  function confirmedHomeworkDetail(response, baseUrl, item, answerId = '') {
+    const url = response.ok && matchingHomeworkUrl(response.finalUrl, baseUrl, item, true);
+    if (!url || (answerId && answerId !== '0' && new URL(url).searchParams.get('answerId') !== answerId)) return '';
+    const doc = new DOMParser().parseFromString(response.text, 'text/html');
+    const title = normalizeHomeworkTitle(doc.querySelector('h2.mark_title')?.textContent);
+    const pageWorkId = doc.querySelector('input#workId')?.value;
+    if ((title && title !== normalizeHomeworkTitle(item.title)) || (pageWorkId && pageWorkId !== String(item.workId))) {
+      directLog('详情页与所选作业不符', { expectedWorkId: item.workId, pageWorkId, expectedTitle: item.title });
+      return '';
+    }
+    return url;
+  }
+
+  async function followHomeworkEntry(entryUrl, item) {
+    if (!matchingHomeworkUrl(entryUrl, work, item)) return '';
+    const answerId = new URL(entryUrl).searchParams.get('answerId');
     const response = await requestHtml(entryUrl);
     const finalUrl = response.finalUrl || entryUrl;
-    directLog('作业入口响应', { ok: response.ok, path: new URL(finalUrl).pathname, status: response.status });
+    const landing = new URL(finalUrl);
+    directLog('作业入口响应', { ok: response.ok, path: landing.pathname, expectedWorkId: item.workId, landingWorkId: landing.searchParams.get('workId'), status: response.status });
     if (!response.ok) return '';
-    const redirectUrl = homeworkDetailUrl(finalUrl, entryUrl, item, entryUrl);
+    const redirectUrl = confirmedHomeworkDetail(response, entryUrl, item, answerId);
     if (redirectUrl) return redirectUrl;
 
     // Some work entry pages contain the destination in an HTML link or a script redirect.
     const html = response.text.replace(/&amp;/g, '&').replace(/\\\//g, '/');
     const links = html.matchAll(/["'\s=]((?:https?:)?(?:\/\/[^/"'\s<>]+)?\/(?:(?:mooc-ans|mooc2-ans)\/)?mooc2\/work\/(?:dowork|view)\?[^"'\s<>\\]+)/gi);
     for (const [, rawUrl] of links) {
-      const url = homeworkDetailUrl(rawUrl, finalUrl, item, entryUrl);
-      if (url) return url;
+      const url = matchingHomeworkUrl(rawUrl, finalUrl, item, true);
+      if (!url || url === finalUrl) continue;
+      if (answerId && answerId !== '0' && new URL(url).searchParams.get('answerId') !== answerId) continue;
+      const detailUrl = confirmedHomeworkDetail(await requestHtml(url, finalUrl), url, item, answerId);
+      if (detailUrl) return detailUrl;
     }
     return '';
   }
 
-  function pickDirectUrlFromWorkList(doc, item, workId) {
-    const targetTitle = String(item?.title || '').replace(/\s+/g, '').trim();
+  function pickDirectUrlFromWorkList(doc, item, baseUrl) {
+    const targetTitle = normalizeHomeworkTitle(item.title);
     const items = doc.querySelectorAll('li, .bottomList ul li, .work-list li');
-    const exactTitleMatches = [];
-    const substringTitleMatches = [];
     for (const li of items) {
       let candidateUrl = li.getAttribute('data')
         || li.querySelector('[data]')?.getAttribute('data')
@@ -451,21 +454,11 @@
         const urlInHtml = li.innerHTML.match(/(?:https?:)?\/\/[^"'\s<>)]*work[^"'\s<>)]*/i);
         if (urlInHtml?.[0]) candidateUrl = urlInHtml[0];
       }
-      if (!candidateUrl || (!/work/i.test(candidateUrl) && !/doHomeWork/i.test(candidateUrl))) continue;
-      const normalized = normalizeChaoxingUrl(candidateUrl, 'https://mooc1.chaoxing.com');
-      if (workId && /^\d+$/.test(workId) && hasExactWorkIdParam(normalized, workId)) return normalized;
-      if (targetTitle) {
-        const titleNodeText = (li.querySelector?.('.overHidden2, .tit, p, a, h3, h4')?.textContent || '').replace(/\s+/g, '').trim();
-        const cleanText = (li.textContent || '').replace(/\s+/g, '').trim();
-        if (titleNodeText && titleNodeText === targetTitle) {
-          exactTitleMatches.push(normalized);
-        } else if (cleanText.includes(targetTitle)) {
-          substringTitleMatches.push(normalized);
-        }
-      }
+      const url = matchingHomeworkUrl(candidateUrl, baseUrl, item);
+      if (!url) continue;
+      const title = normalizeHomeworkTitle(li.querySelector('.overHidden2, .tit')?.textContent);
+      if (!title || title === targetTitle) return url;
     }
-    if (exactTitleMatches.length === 1) return exactTitleMatches[0];
-    if (exactTitleMatches.length === 0 && substringTitleMatches.length === 1) return substringTitleMatches[0];
     return '';
   }
 
@@ -580,7 +573,7 @@
     const classId = String(item?.clazzId || item?.classId || '').trim();
     if (!courseId || !classId) {
       lastDirectFailureReason = '缺少课程或班级参数';
-      return item?.raw ? normalizeChaoxingUrl(item.raw, 'https://mooc1-api.chaoxing.com') : fallbackUrl;
+      return fallbackUrl;
     }
     const cacheKey = courseId + '_' + classId;
     try {
@@ -651,12 +644,12 @@
         lastDirectFailureReason = '作业列表请求失败（网络或 HTTP 错误）';
         return fallbackUrl;
       }
-      const redirectedDetail = homeworkDetailUrl(workRes.finalUrl, workListUrl, item);
+      const redirectedDetail = confirmedHomeworkDetail(workRes, workListUrl, item);
       if (redirectedDetail) return redirectedDetail;
 
       const doc = new DOMParser().parseFromString(workRes.text, 'text/html');
       const workId = String(item?.workId || '').trim();
-      const directUrl = pickDirectUrlFromWorkList(doc, item, workId);
+      const directUrl = pickDirectUrlFromWorkList(doc, item, workRes.finalUrl || workListUrl);
       if (directUrl) {
         directLog('匹配到作业入口', { workId, title: item?.title, path: new URL(directUrl).pathname });
         return directUrl;
@@ -667,13 +660,7 @@
           .filter(li => /work\/(task|view)|dowork|doHomeWork/i.test(li.getAttribute('data') || li.innerHTML || '')).length;
       } catch (error) { }
       lastDirectFailureReason = `作业列表未匹配到目标作业（列表 ${count} 条，workId=${workId || '空'}，标题=${item?.title || '空'}）`;
-      directLog('作业列表匹配失败', {
-        reason: lastDirectFailureReason,
-        samples: [...doc.querySelectorAll('li[data]')].slice(0, 5).map(li => ({
-          data: li.getAttribute('data'),
-          label: li.getAttribute('aria-label')
-        }))
-      });
+      directLog('作业列表匹配失败', lastDirectFailureReason);
     } catch (error) {
       lastDirectFailureReason = '解析异常：' + (error?.message || String(error));
       directLog('解析异常', error?.stack || String(error));
@@ -683,9 +670,6 @@
 
   async function resolveDirectHomeworkUrl(item, fallbackUrl) {
     const nativeUrl = item.raw ? normalizeChaoxingUrl(item.raw, work) : '';
-    const nativeDetail = nativeUrl && homeworkDetailUrl(nativeUrl, nativeUrl, item);
-    if (nativeDetail) return nativeDetail;
-
     const entryUrl = await findHomeworkEntryUrl(item, fallbackUrl);
     if (entryUrl !== fallbackUrl) {
       const detailUrl = await followHomeworkEntry(entryUrl, item);
@@ -695,8 +679,8 @@
       const detailUrl = await followHomeworkEntry(nativeUrl, item);
       if (detailUrl) return detailUrl;
     }
-    if (entryUrl !== fallbackUrl) lastDirectFailureReason = '学习通未返回作业详情页';
-    return entryUrl;
+    if (entryUrl !== fallbackUrl) lastDirectFailureReason = '学习通未返回与所选作业相符的详情页';
+    return fallbackUrl;
   }
   const rows = vue.shallowRef([]);
   const filter = vue.ref('pending');
@@ -827,7 +811,7 @@
       };
       const openHomework = async (event, item) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        if (item.detailUrl && homeworkDetailUrl(item.detailUrl, item.detailUrl, item)) return;
+        if (item.detailUrl && matchingHomeworkUrl(item.detailUrl, item.detailUrl, item, true)) return;
         event.preventDefault();
         if (resolvingKey.value) return;
         const fallbackUrl = getCourseFallbackHref(item);
@@ -849,10 +833,9 @@
           ]);
           const finalUrl = directUrl && directUrl !== '#' ? directUrl : fallbackUrl;
           if (finalUrl !== fallbackUrl) rememberDetailUrl(item, finalUrl);
-          if (!homeworkDetailUrl(finalUrl, fallbackUrl, item, finalUrl)) {
+          if (finalUrl === fallbackUrl) {
             const footer = $('footer');
-            const destination = finalUrl === fallbackUrl ? '课程作业列表' : '学习通原生作业入口';
-            if (footer) footer.textContent = `未能确认详情页（${timedOut ? '请求超时' : lastDirectFailureReason || '未知原因'}），已打开${destination}。`;
+            if (footer) footer.textContent = `未能确认详情页（${timedOut ? '请求超时' : lastDirectFailureReason || '未知原因'}），已打开课程作业列表。`;
           }
           if (popupWin && !popupWin.closed) {
             popupWin.location.href = finalUrl;
@@ -869,7 +852,7 @@
         const _component_v_btn = vue.resolveComponent("v-btn");
         const _component_v_data_table = vue.resolveComponent("v-data-table");
         return vue.h(_component_v_data_table, {
-              "no-data-text": emptyText(), items: vue.unref(extractedData), search: search.value, mobile: false, hover: "", headers, sticky: "", "items-per-page": "-1", "hide-default-footer": ""
+              "no-data-text": emptyText(), items: vue.unref(extractedData), "item-value": taskKeyOf, search: search.value, mobile: false, hover: "", headers, sticky: "", "items-per-page": "-1", "hide-default-footer": ""
             }, {
               "item.ignore": vue.withCtx(({ item }) => item.key
                 ? vue.h(_component_v_btn, { variant: "text", onClick: () => toggleIgnored(item) },
