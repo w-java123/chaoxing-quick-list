@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.11
+// @version      1.4.12
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -42,6 +42,18 @@
   const vue = Vue;
   const work = 'https://mooc1-api.chaoxing.com/work/stu-work';
   const phone = 'https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode';
+  let warmedHomeworkConnections = false;
+  function warmHomeworkConnections() {
+    if (warmedHomeworkConnections || navigator.connection?.saveData) return;
+    warmedHomeworkConnections = true;
+    // The detail page loads render-blocking assets from both origins.
+    for (const origin of ['https://mooc1.chaoxing.com', 'https://mooc-res2.chaoxing.com']) {
+      const hint = document.createElement('link');
+      hint.rel = 'preconnect';
+      hint.href = origin;
+      document.head.append(hint);
+    }
+  }
   function request(url) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
@@ -1305,6 +1317,7 @@
     $('#switch').textContent = homework ? '切换到考试' : '切换到作业';
     $('#switch').onclick = () => openList(!homework);
     if (!dialog.open) dialog.showModal();
+    if (homework) warmHomeworkConnections();
     const sources = homework ? [work] : [phone, API_EXAM_LIST];
     const [results, courseResult] = await Promise.all([
       Promise.allSettled(sources.map(load)),
