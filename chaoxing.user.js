@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.9
+// @version      1.4.11
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
@@ -359,7 +359,41 @@
   const UNGROUPED_LABEL = "未分组";
   const homeworkEncCache = new Map();
   const homeworkListCache = new Map();
+  const homeworkListRequests = new Map();
   const homeworkListCacheMs = 60000;
+  const homeworkDetailCache = vue.shallowReactive(new Map());
+  const homeworkDetailRequests = new Map();
+  const homeworkDetailCacheMs = 120000;
+  const viewedDetailCacheMs = 60 * 60 * 1000;
+  const detailKey = item => JSON.stringify([item.key || [item.courseId, item.clazzId, item.workId, item.title], item.status, item.uncommitted]);
+
+  function cacheDetail(item, entry) {
+    const key = detailKey(item);
+    homeworkDetailCache.set(key, entry);
+    setTimeout(() => {
+      if (homeworkDetailCache.get(key) === entry) homeworkDetailCache.delete(key);
+    }, entry.expiresAt - Date.now());
+  }
+
+  function recentDetails(uid) {
+    const saved = GM_getValue('viewedDetails:' + uid, []);
+    return Array.isArray(saved) ? saved.filter(entry => entry?.expiresAt > Date.now()) : [];
+  }
+
+  function rememberViewed(item, url) {
+    if (!item.detailUid || !item.key || !item.courseId || !item.clazzId || item.uncommitted) return;
+    const key = detailKey(item);
+    const previous = homeworkDetailCache.get(key);
+    if (previous?.key === key) return;
+    const entry = { key, url, expiresAt: Date.now() + viewedDetailCacheMs };
+    cacheDetail(item, entry);
+    try {
+      const others = recentDetails(item.detailUid).filter(row => row.key !== key);
+      GM_setValue('viewedDetails:' + item.detailUid, [entry, ...others.slice(0, 199)]);
+    } catch (error) {
+      console.warn('作业详情链接仅在本页缓存');
+    }
+  }
   const directDebugLogs = [];
 
   function directLog(stage, detail) {
@@ -410,6 +444,7 @@
     const doc = new DOMParser().parseFromString(response.text, 'text/html');
     const title = normalizeHomeworkTitle(doc.querySelector('h2.mark_title')?.textContent);
     const pageWorkId = doc.querySelector('input#workId')?.value;
+    if (!title && !pageWorkId) return '';
     if ((title && title !== normalizeHomeworkTitle(item.title)) || (pageWorkId && pageWorkId !== String(item.workId))) {
       directLog('详情页与所选作业不符', { expectedWorkId: item.workId, pageWorkId, expectedTitle: item.title });
       return '';
@@ -573,23 +608,14 @@
     return list && Date.now() - list.fetchedAt < homeworkListCacheMs ? list : undefined;
   }
 
-  async function resolveHomeworkFromCourse(item, result, cachedList) {
+  async function fetchHomeworkList(item) {
     const courseId = String(item?.courseId || '').trim();
     const classId = String(item?.clazzId || item?.classId || '').trim();
     if (!courseId || !classId) {
-      result.reason = '缺少课程或班级参数';
-      return '';
+      return { reason: '缺少课程或班级参数' };
     }
     const cacheKey = homeworkClassKey(item);
     try {
-      if (cachedList) {
-        const entryUrl = pickDirectUrlFromWorkList(cachedList.doc, item, cachedList.baseUrl);
-        if (entryUrl) {
-          const detailUrl = await followHomeworkEntry(entryUrl, item);
-          if (detailUrl) return detailUrl;
-          homeworkListCache.delete(cacheKey);
-        }
-      }
       const cpi = String(item?.cpi || cpiByClass.get(courseId + ':' + classId) || cpiByClass.get(courseId) || '').trim();
       let cached = homeworkEncCache.get(cacheKey) || {};
       let { stuenc = '', workEnc = '', directFrameSrc = '', finalStuUrl = '' } = cached;
@@ -635,9 +661,8 @@
       }
 
       if (!directFrameSrc && !workEnc) {
-        result.reason = '课程页未返回作业列表入口';
         directLog('缺少课程令牌', { finalStuUrl, middleUrl, middleOk: middleRes?.ok, middleStatus: middleRes?.status, middleLength: middleHtml?.length || 0, middleError: middleRes?.error || '' });
-        return '';
+        return { reason: '课程页未返回作业列表入口' };
       }
       const workListUrl = directFrameSrc
         || `https://mooc1.chaoxing.com/mooc2/work/list?courseId=${encodeURIComponent(courseId)}&classId=${encodeURIComponent(classId)}${cpi ? `&cpi=${encodeURIComponent(cpi)}` : ''}&ut=s${stuenc ? `&stuenc=${encodeURIComponent(stuenc)}` : ''}&enc=${encodeURIComponent(workEnc)}`;
@@ -650,49 +675,62 @@
         ok: workRes.ok,
         length: workRes.text?.length || 0,
         finalUrl: workRes.finalUrl,
-        workId: String(item?.workId || ''),
-        title: item?.title || ''
+        courseId,
+        classId
       });
       if (!workRes.ok || !workRes.text) {
-        result.reason = '作业列表请求失败（网络或 HTTP 错误）';
+        return { reason: '作业列表请求失败（网络或 HTTP 错误）' };
+      }
+      const doc = new DOMParser().parseFromString(workRes.text, 'text/html');
+      const baseUrl = workRes.finalUrl || workListUrl;
+      const list = { doc, baseUrl, fetchedAt: Date.now() };
+      if (doc.querySelector('li[data*="/work/"]')) homeworkListCache.set(cacheKey, list);
+      return { ...list, response: workRes };
+    } catch (error) {
+      directLog('解析异常', error?.stack || String(error));
+      return { reason: '作业列表解析失败' };
+    }
+  }
+
+  function loadHomeworkList(item) {
+    const key = homeworkClassKey(item);
+    if (!homeworkListRequests.has(key)) {
+      homeworkListRequests.set(key, fetchHomeworkList(item).finally(() => homeworkListRequests.delete(key)));
+    }
+    return homeworkListRequests.get(key);
+  }
+
+  async function resolveHomeworkFromCourse(item, result, cachedList, prefetch) {
+    const lists = cachedList && !prefetch ? [cachedList, null] : [cachedList];
+    for (const cached of lists) {
+      const list = cached || await loadHomeworkList(item);
+      if (!list.doc) {
+        result.reason = list.reason;
         return '';
       }
-      const redirectedDetail = confirmedHomeworkDetail(workRes, workListUrl, item);
-      if (redirectedDetail) return redirectedDetail;
-
-      const doc = new DOMParser().parseFromString(workRes.text, 'text/html');
-      const workId = String(item?.workId || '').trim();
-      const baseUrl = workRes.finalUrl || workListUrl;
-      const directUrl = pickDirectUrlFromWorkList(doc, item, baseUrl);
-      if (directUrl) {
-        directLog('匹配到作业入口', { workId, title: item?.title, path: new URL(directUrl).pathname });
-        const detailUrl = result.nativeDetail || await followHomeworkEntry(directUrl, item);
-        if (detailUrl) {
-          homeworkListCache.set(cacheKey, { doc, baseUrl, fetchedAt: Date.now() });
-        } else {
-          result.reason = '学习通未返回与所选作业相符的详情页';
-        }
-        return detailUrl;
+      if (list.response) {
+        const redirectedDetail = confirmedHomeworkDetail(list.response, list.baseUrl, item);
+        if (redirectedDetail) return redirectedDetail;
       }
-      let count = 0;
-      try {
-        count = [...doc.querySelectorAll('li[data], div.bottomList li')]
-          .filter(li => /work\/(task|view)|dowork|doHomeWork/i.test(li.getAttribute('data') || li.innerHTML || '')).length;
-      } catch (error) { }
-      result.reason = `作业列表未匹配到目标作业（列表 ${count} 条，workId=${workId || '空'}，标题=${item?.title || '空'}）`;
-      directLog('作业列表匹配失败', result.reason);
-    } catch (error) {
-      result.reason = '解析异常：' + (error?.message || String(error));
-      directLog('解析异常', error?.stack || String(error));
+      const entry = pickDirectUrlFromWorkList(list.doc, item, list.baseUrl);
+      if (!entry) {
+        result.reason = '作业列表未匹配到所选作业';
+        continue;
+      }
+      const answerId = new URL(entry).searchParams.get('answerId');
+      if (prefetch && (!answerId || answerId === '0')) return '';
+      const detail = result.nativeDetail || await followHomeworkEntry(entry, item);
+      if (detail) return detail;
+      result.reason = '学习通未返回与所选作业相符的详情页';
     }
     return '';
   }
 
-  async function resolveDirectHomeworkUrl(item, result) {
+  async function resolveDirectHomeworkUrl(item, result, prefetch = false) {
     const nativeUrl = matchingHomeworkUrl(item.raw, work, item);
     const cachedList = freshHomeworkList(item);
-    const courseDetail = resolveHomeworkFromCourse(item, result, cachedList);
-    if (!nativeUrl) return courseDetail;
+    const courseDetail = resolveHomeworkFromCourse(item, result, cachedList, prefetch);
+    if (prefetch || !nativeUrl) return courseDetail;
     if (cachedList) return await courseDetail || followHomeworkEntry(nativeUrl, item);
 
     const requireDetail = url => {
@@ -815,7 +853,7 @@
         { key: "action", title: "操作", sortable: false },
         { key: "ignore", title: "", sortable: false }
       ];
-      const resolvingKey = vue.ref('');
+      const resolvingKeys = vue.reactive(new Set());
       const getCourseFallbackHref = (item) => {
         const courseId = item.courseId;
         const clazzId = item.clazzId;
@@ -825,56 +863,117 @@
         requestUrl.searchParams.append("pageHeader", "8");
         return requestUrl.href;
       };
-      const getCourseLinkHref = (item) => item.detailUrl || getCourseFallbackHref(item);
       const taskKeyOf = item => item.key || [item.courseId, item.clazzId, item.workId, item.title].join('|');
-      const rememberDetailUrl = (item, url) => {
-        rows.value = rows.value.map(row => {
-          const sameRow = row === item || (
-            row.title === item.title
-            && row.courseId === item.courseId
-            && row.clazzId === item.clazzId
-            && row.workId === item.workId
-          );
-          return sameRow ? { ...row, detailUrl: url } : row;
-        });
+      const cachedDetail = item => {
+        const entry = homeworkDetailCache.get(detailKey(item));
+        return entry && entry.expiresAt > Date.now() && matchingHomeworkUrl(entry.url, work, item, true);
       };
+      const getCourseLinkHref = item => cachedDetail(item) || getCourseFallbackHref(item);
+      const prepareDetail = (item, prefetch = false) => {
+        const key = detailKey(item);
+        const cached = cachedDetail(item);
+        if (cached) return Promise.resolve({ url: cached });
+        if (homeworkDetailRequests.has(key)) return homeworkDetailRequests.get(key);
+        const result = { reason: '' };
+        const promise = resolveDirectHomeworkUrl(item, result, prefetch).then(url => {
+          if (url) cacheDetail(item, { url, expiresAt: Date.now() + homeworkDetailCacheMs });
+          return { url, reason: result.reason };
+        }).catch(() => ({ url: '', reason: '解析作业详情失败' }))
+          .finally(() => homeworkDetailRequests.delete(key));
+        homeworkDetailRequests.set(key, promise);
+        return promise;
+      };
+
+      const itemsByLink = new Map();
+      const visibleLinks = new Set();
+      let preparing = 0;
+      const runPrefetch = () => {
+        while (dialog.open && preparing < 2 && visibleLinks.size) {
+          const link = visibleLinks.values().next().value;
+          const item = itemsByLink.get(link);
+          visibleLinks.delete(link);
+          observer.unobserve(link);
+          if (!item || cachedDetail(item)) continue;
+          preparing++;
+          prepareDetail(item, true).finally(() => {
+            preparing--;
+            runPrefetch();
+          });
+        }
+      };
+      const observer = new IntersectionObserver(entries => {
+        for (const { target, isIntersecting } of entries) {
+          if (isIntersecting) visibleLinks.add(target);
+          else visibleLinks.delete(target);
+        }
+        runPrefetch();
+      }, { root: dialog, scrollMargin: "0px 0px 350px" });
+      const prepareWhenVisible = {
+        mounted(link, { value: item }) {
+          if (item.workId && item.courseId && item.clazzId && !item.uncommitted
+            && /待批|已完成|已交|已提交|已批|已评/.test(item.status)) {
+            itemsByLink.set(link, item);
+            observer.observe(link);
+          }
+        },
+        beforeUnmount(link) {
+          observer.unobserve(link);
+          visibleLinks.delete(link);
+          itemsByLink.delete(link);
+        }
+      };
+      vue.onBeforeUnmount(() => {
+        observer.disconnect();
+        visibleLinks.clear();
+        itemsByLink.clear();
+      });
+
       const openHomework = async (event, item) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        if (item.detailUrl && matchingHomeworkUrl(item.detailUrl, item.detailUrl, item, true)) return;
+        const cached = cachedDetail(item);
+        if (cached) {
+          rememberViewed(item, cached);
+          if (event.currentTarget.href !== cached) {
+            event.preventDefault();
+            window.open(cached, '_blank', 'noopener,noreferrer');
+          }
+          return;
+        }
         event.preventDefault();
-        if (resolvingKey.value) return;
         const fallbackUrl = getCourseFallbackHref(item);
-        const taskKey = taskKeyOf(item);
-        const result = { reason: '' };
+        const taskKey = detailKey(item);
+        if (resolvingKeys.has(taskKey)) return;
+        const alreadyPreparing = homeworkDetailRequests.has(taskKey);
         const popupWin = window.open('about:blank', '_blank');
         if (!popupWin) {
           $('footer').textContent = '弹出窗口被浏览器拦截，请允许学习通站点的弹出式窗口。';
         }
-        resolvingKey.value = taskKey;
+        resolvingKeys.add(taskKey);
         let timedOut = false;
         let timeout;
         try {
-          const directUrl = await Promise.race([
-            resolveDirectHomeworkUrl(item, result),
+          const result = await Promise.race([
+            prepareDetail(item).then(result => (result.url || !alreadyPreparing) ? result : prepareDetail(item)),
             new Promise(resolve => {
-              timeout = setTimeout(() => { timedOut = true; resolve(fallbackUrl); }, 15000);
+              timeout = setTimeout(() => { timedOut = true; resolve({}); }, 15000);
             })
           ]);
-          const finalUrl = directUrl && directUrl !== '#' ? directUrl : fallbackUrl;
-          if (finalUrl !== fallbackUrl) rememberDetailUrl(item, finalUrl);
+          const finalUrl = result.url || fallbackUrl;
           if (finalUrl === fallbackUrl) {
             const footer = $('footer');
             if (footer) footer.textContent = `未能确认详情页（${timedOut ? '请求超时' : result.reason || '未知原因'}），已打开课程作业列表。`;
           }
           if (popupWin && !popupWin.closed) {
             popupWin.location.href = finalUrl;
+            if (result.url) rememberViewed(item, result.url);
           } else if (!popupWin) {
             const opened = window.open(finalUrl, '_blank');
+            if (opened && result.url) rememberViewed(item, result.url);
             if (!opened) $('footer').textContent = '弹出窗口被浏览器拦截，请允许学习通站点的弹出式窗口。';
           }
         } finally {
           clearTimeout(timeout);
-          resolvingKey.value = '';
+          resolvingKeys.delete(taskKey);
         }
       };
       return (_ctx, _cache) => {
@@ -890,12 +989,12 @@
               "item.status": statusCell,
               "item.leftTime": timeCell,
               "item.action": vue.withCtx(({ item }) => [
-                vue.createVNode(_component_v_btn, {
+                vue.withDirectives(vue.createVNode(_component_v_btn, {
                   variant: item.uncommitted ? "tonal" : "plain", color: "primary", href: getCourseLinkHref(item), target: "_blank", rel: "noopener noreferrer",
-                  loading: resolvingKey.value === taskKeyOf(item), onClick: event => openHomework(event, item)
+                  loading: resolvingKeys.has(detailKey(item)), onClick: event => openHomework(event, item)
                 }, {
                   default: vue.withCtx(() => [vue.createTextVNode(vue.toDisplayString(item.uncommitted ? "立即完成" : "查看详情"), 1)])
-                }, 1032, ["variant", "href", "loading"])
+                }, 1032, ["variant", "href", "loading"]), [[prepareWhenVisible, item]])
               ])
         });
       };
@@ -1231,11 +1330,16 @@
     cpiByClass = courseData.cpiByClass || new Map();
     if (homework) {
       const uid = document.cookie.match(/(?:^|;\s*)_uid=(\d+)/)?.[1] || 'local';
+      const detailUid = uid === 'local' ? '' : uid;
+      const viewed = new Map(detailUid ? recentDetails(detailUid).map(entry => [entry.key, entry]) : []);
       rows.value = results[0].value.map(item => {
         const legacyKey = item.workId && 'ignored:' + uid + ':' + JSON.stringify([item.courseId || null, item.clazzId || null, item.workId]);
         const key = item.workId && 'ignored:' + uid + ':' + JSON.stringify([item.courseId || null, item.clazzId || null, item.workId, String(item.title || '').trim()]);
         const stored = key ? GM_getValue(key, legacyKey && legacyKey !== key ? GM_getValue(legacyKey, false) : false) : false;
-        return {...item, key, ignored: !!key && stored};
+        const row = {...item, key, detailUid, ignored: !!key && stored};
+        const entry = viewed.get(detailKey(row));
+        if (entry && matchingHomeworkUrl(entry.url, work, row, true)) cacheDetail(row, entry);
+        return row;
       });
     } else {
       const freshExams = [];
