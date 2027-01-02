@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.14
-// @homepageURL  https://greasyfork.org/zh-CN/scripts/614176
+// @version      1.4.15
+// @homepageURL  https://github.com/w-java123/chaoxing-quick-list
 // @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
 // @downloadURL  https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
