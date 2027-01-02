@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         一键查看学习通作业/考试
 // @namespace    local.chaoxing.simple-list
-// @version      1.4.12
+// @version      1.4.13
 // @homepageURL  https://github.com/w-java123/chaoxing-quick-list
-// @supportURL   https://github.com/w-java123/chaoxing-quick-list/issues
+// @supportURL   https://greasyfork.org/zh-CN/scripts/614176
 // @updateURL    https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
 // @downloadURL  https://raw.githubusercontent.com/w-java123/chaoxing-quick-list/main/chaoxing.user.js
 // @description  按需查看作业和考试，支持按文件夹与科目筛选，可拖动入口，作业可直达答题页，可在本机忽略或恢复单份作业。
